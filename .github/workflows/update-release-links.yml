@@ -101,7 +101,14 @@ jobs:
             git fetch --no-tags --depth=1 origin "$branch"
             git show FETCH_HEAD:README.md > "$RUNNER_TEMP/branch-README.md"
             behind=$(gh api "repos/$REPO/compare/$base...$branch" --jq .behind_by)
-            args=(--branch-readme "$RUNNER_TEMP/branch-README.md" --behind-by "$behind")
+            # The tooling's ownership rule: an open PR to the default branch
+            # carrying the release-updater label or the managed-body sentinel.
+            managed=$(gh pr list --repo "$REPO" --head "$branch" --base "$base" --state open \
+              --json number,labels,body \
+              --jq '[.[] | select((.labels | map(.name) | index("release-updater")) or (.body | contains("<!-- release-updater:managed -->")))] | length')
+            open_pr=no
+            if [ "$managed" -gt 0 ]; then open_pr=yes; fi
+            args=(--branch-readme "$RUNNER_TEMP/branch-README.md" --behind-by "$behind" --open-pr "$open_pr")
           fi
           python3 .github/scripts/release_updater_gate.py \
             --tooling updater-tooling/scripts --root . --snapshot snapshot.json \
@@ -124,7 +131,8 @@ jobs:
             echo "::error::$branch carries commits from another actor; a human must resolve it: $foreign"
             exit 1
           fi
-          for pr in $(gh pr list --repo "$REPO" --head "$branch" --state open --json number --jq '.[].number'); do
+          for pr in $(gh pr list --repo "$REPO" --head "$branch" --base "$base" --state open --json number,labels,body \
+              --jq '.[] | select((.labels | map(.name) | index("release-updater")) or (.body | contains("<!-- release-updater:managed -->"))) | .number'); do
             gh pr close "$pr" --repo "$REPO" --comment "Superseded by the release updater gate (${{ steps.gate.outputs.action }}): the branch differed from $base only by its verification date, or had fallen behind $base. A changed set of release links is proposed again from $base."
           done
           gh api -X DELETE "repos/$REPO/git/refs/heads/$branch"

@@ -62,7 +62,7 @@ class Decide(unittest.TestCase):
         # differs from main only by its date.
         branch = redated(MAIN, b"1 December 2026")
         proposal = redated(MAIN, b"2 December 2026")
-        self.assertEqual(gate.decide(MAIN, proposal, branch, 577), "retire")
+        self.assertEqual(gate.decide(MAIN, proposal, branch, 577, has_open_pr=True), "retire")
 
     def test_a_link_change_without_a_branch_proposes(self) -> None:
         self.assertEqual(gate.decide(MAIN, relinked(MAIN), None, None), "propose")
@@ -70,21 +70,36 @@ class Decide(unittest.TestCase):
     def test_a_current_branch_with_the_same_links_needs_nothing(self) -> None:
         branch = redated(relinked(MAIN), b"1 December 2026")
         proposal = redated(relinked(MAIN), b"2 December 2026")
-        self.assertEqual(gate.decide(MAIN, proposal, branch, 0), "current")
+        self.assertEqual(gate.decide(MAIN, proposal, branch, 0, has_open_pr=True), "current")
 
     def test_a_branch_behind_main_is_recreated(self) -> None:
-        self.assertEqual(gate.decide(MAIN, relinked(MAIN), relinked(MAIN), 1), "recreate")
+        self.assertEqual(gate.decide(MAIN, relinked(MAIN), relinked(MAIN), 1, has_open_pr=True), "recreate")
 
     def test_a_branch_with_other_links_is_recreated(self) -> None:
-        self.assertEqual(gate.decide(MAIN, relinked(MAIN), MAIN, 0), "recreate")
+        self.assertEqual(gate.decide(MAIN, relinked(MAIN), MAIN, 0, has_open_pr=True), "recreate")
 
     def test_another_file_change_is_never_reported_current(self) -> None:
         self.assertEqual(
-            gate.decide(MAIN, MAIN, MAIN, 0, other_files_change=True), "recreate")
+            gate.decide(MAIN, MAIN, MAIN, 0, other_files_change=True, has_open_pr=True),
+            "recreate")
 
     def test_an_existing_branch_needs_its_distance_from_main(self) -> None:
         with self.assertRaises(ValueError):
-            gate.decide(MAIN, relinked(MAIN), MAIN, None)
+            gate.decide(MAIN, relinked(MAIN), MAIN, None, has_open_pr=True)
+        with self.assertRaises(ValueError):
+            gate.decide(MAIN, relinked(MAIN), MAIN, 0)
+
+    def test_a_current_branch_without_an_open_managed_pr_is_recreated(self) -> None:
+        # The tooling commits before it opens the PR; a failed PR creation, or
+        # a PR closed without deleting the branch, must not idle the updater.
+        branch = redated(relinked(MAIN), b"1 December 2026")
+        proposal = redated(relinked(MAIN), b"2 December 2026")
+        self.assertEqual(
+            gate.decide(MAIN, proposal, branch, 0, has_open_pr=False), "recreate")
+
+    def test_retiring_needs_no_open_pr(self) -> None:
+        branch = redated(MAIN, b"1 December 2026")
+        self.assertEqual(gate.decide(MAIN, MAIN, branch, 0, has_open_pr=False), "retire")
 
 
 def job_steps(workflow: str, job: str) -> str:
@@ -126,6 +141,16 @@ class UpdaterWorkflow(unittest.TestCase):
         self.assertIn("-X DELETE", retire)
         self.assertNotIn("--force", retire)
         self.assertNotIn("push", retire)
+
+    def test_only_managed_prs_count_and_are_closed(self) -> None:
+        propose = job_steps("update-release-links.yml", "propose")
+        for name in ("Decide whether there is anything to propose", "Retire the stale proposal"):
+            block = step(propose, name)
+            self.assertIn('index("release-updater")', block)
+            self.assertIn("<!-- release-updater:managed -->", block)
+            self.assertIn('--base "$base"', block)
+        self.assertIn('--open-pr "$open_pr"',
+                      step(propose, "Decide whether there is anything to propose"))
 
     def test_the_updater_runs_daily_and_on_release(self) -> None:
         body = (WORKFLOWS / "update-release-links.yml").read_text()

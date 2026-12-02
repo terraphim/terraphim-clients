@@ -15,12 +15,14 @@ prints one action:
 
   skip      no link change and no bot branch: nothing to do
   retire    no link change but a bot branch exists: close its PR, delete it
-  current   the bot branch already carries these links on top of main: no
-            commit and no CI dispatch
+  current   the bot branch already carries these links on top of main and
+            its managed PR is open: no commit and no CI dispatch
   propose   a link change and no bot branch: the tooling creates the branch
             from main, opens the PR and dispatches CI
-  recreate  a link change and a stale bot branch (behind main, or carrying
-            other links): retire it, then propose from main
+  recreate  a link change and a stale bot branch (behind main, carrying
+            other links, or without an open managed PR - for instance after
+            the tooling committed but failed to open the PR): retire it, then
+            propose from main
 """
 from __future__ import annotations
 
@@ -55,16 +57,23 @@ def links_only(readme: bytes) -> bytes:
 
 def decide(main_readme: bytes, proposed_readme: bytes,
            branch_readme: Optional[bytes], behind_by: Optional[int],
-           other_files_change: bool = False) -> str:
-    """Pick the action; branch_readme is None when no bot branch exists."""
+           other_files_change: bool = False,
+           has_open_pr: Optional[bool] = None) -> str:
+    """Pick the action; branch_readme is None when no bot branch exists.
+
+    has_open_pr says whether an open PR from the bot branch carries the
+    tooling's ownership marks (the release-updater label or the managed-body
+    sentinel) and targets the default branch.
+    """
     changed = other_files_change or links_only(proposed_readme) != links_only(main_readme)
     if branch_readme is None:
         return "propose" if changed else "skip"
     if not changed:
         return "retire"
-    if behind_by is None:
-        raise ValueError("behind_by is required when the bot branch exists")
-    if behind_by == 0 and not other_files_change and \
+    if behind_by is None or has_open_pr is None:
+        raise ValueError(
+            "behind_by and has_open_pr are required when the bot branch exists")
+    if behind_by == 0 and has_open_pr and not other_files_change and \
             links_only(branch_readme) == links_only(proposed_readme):
         return "current"
     return "recreate"
@@ -89,11 +98,14 @@ def main(argv=None) -> int:
                     help="README.md of bot/release-updater, when the branch exists")
     ap.add_argument("--behind-by", type=int,
                     help="commits the bot branch is behind the default branch")
+    ap.add_argument("--open-pr", choices=("yes", "no"),
+                    help="whether a managed PR from the bot branch is open")
     ap.add_argument("--github-output", type=Path,
                     help="append action=<action> to this file")
     args = ap.parse_args(argv)
-    if (args.branch_readme is None) != (args.behind_by is None):
-        ap.error("--branch-readme and --behind-by go together")
+    branch_args = (args.branch_readme, args.behind_by, args.open_pr)
+    if any(a is None for a in branch_args) and any(a is not None for a in branch_args):
+        ap.error("--branch-readme, --behind-by and --open-pr go together")
 
     plan = _plan(args.tooling, args.root, args.snapshot)
     changed = [f for f in plan.files if f.original_sha256 != f.proposed_sha256]
@@ -105,6 +117,7 @@ def main(argv=None) -> int:
         branch_readme=args.branch_readme.read_bytes() if args.branch_readme else None,
         behind_by=args.behind_by,
         other_files_change=any(f.path != README for f in changed),
+        has_open_pr=None if args.open_pr is None else args.open_pr == "yes",
     )
     print(f"action={action}")
     if args.github_output:
