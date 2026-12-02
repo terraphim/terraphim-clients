@@ -6,10 +6,16 @@ name: Update release links
 # at the generated branch. The tooling pin is an immutable reviewed commit;
 # updating it requires a reviewed change to this file.
 # See terraphim/terraphim.ai docs/release-link-updater.md.
+#
+# .github/scripts/release_updater_gate.py runs before the tooling. A run whose
+# only difference is the verification date does nothing; a stale bot branch is
+# retired (its PR closed, its ref deleted, never rewritten) and recreated from
+# main; CI is dispatched only when the links themselves change.
+# Daily plus every published release: release links change only on a release.
 
 on:
   schedule:
-    - cron: "23 */6 * * *"
+    - cron: "23 3 * * *"
   workflow_dispatch:
   release:
     types: [published]
@@ -81,13 +87,57 @@ jobs:
         with:
           name: release-update-discovery
 
+      - name: Decide whether there is anything to propose
+        id: gate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          branch=bot/release-updater
+          base=$(gh api "repos/$REPO" --jq .default_branch)
+          args=()
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
+            git fetch --no-tags --depth=1 origin "$branch"
+            git show FETCH_HEAD:README.md > "$RUNNER_TEMP/branch-README.md"
+            behind=$(gh api "repos/$REPO/compare/$base...$branch" --jq .behind_by)
+            args=(--branch-readme "$RUNNER_TEMP/branch-README.md" --behind-by "$behind")
+          fi
+          python3 .github/scripts/release_updater_gate.py \
+            --tooling updater-tooling/scripts --root . --snapshot snapshot.json \
+            "${args[@]}" --github-output "$GITHUB_OUTPUT" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Retire the stale proposal
+        if: steps.gate.outputs.action == 'retire' || steps.gate.outputs.action == 'recreate'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          branch=bot/release-updater
+          base=$(gh api "repos/$REPO" --jq .default_branch)
+          # Same rule as the tooling: only the bot's own commits may be thrown
+          # away. Anything else stops the run for a human.
+          foreign=$(gh api --paginate "repos/$REPO/compare/$base...$branch?per_page=100" \
+            --jq '.commits[] | select((.author.login // .committer.login // "") != "github-actions[bot]") | .sha')
+          if [ -n "$foreign" ]; then
+            echo "::error::$branch carries commits from another actor; a human must resolve it: $foreign"
+            exit 1
+          fi
+          for pr in $(gh pr list --repo "$REPO" --head "$branch" --state open --json number --jq '.[].number'); do
+            gh pr close "$pr" --repo "$REPO" --comment "Superseded by the release updater gate (${{ steps.gate.outputs.action }}): the branch differed from $base only by its verification date, or had fallen behind $base. A changed set of release links is proposed again from $base."
+          done
+          gh api -X DELETE "repos/$REPO/git/refs/heads/$branch"
+
       - name: Propose update PR
+        if: steps.gate.outputs.action == 'propose' || steps.gate.outputs.action == 'recreate'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           python3 updater-tooling/scripts/release_update_pr.py             --repo "terraphim/terraphim-clients"             --target terraphim-clients             --root .             --snapshot snapshot.json             --validation-workflow ci.yml --require-signed             --receipt proposal-receipt.json
 
       - name: Upload proposal receipt
+        if: steps.gate.outputs.action == 'propose' || steps.gate.outputs.action == 'recreate'
         uses: actions/upload-artifact@v4
         with:
           name: release-update-proposal

@@ -9,6 +9,14 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels that pull request's older run, so the
+# self-hosted runner does not build superseded commits. Every other run (main,
+# dispatch) gets a group of its own and is never cancelled or queued behind
+# another. A cancelled run still executes "Remove per-run state" (if: always()).
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
