@@ -2,9 +2,13 @@ name: R2 manifest health
 
 # Read-only migration-aware validation. Legacy stable.json remains healthy
 # below 1.21.15; stable-v2.json is mandatory once legacy reaches 1.21.15.
+# Every six hours: the manifests change only when a release is promoted, the
+# check is read-only, and GitHub delivered the hourly schedule about three
+# times a day anyway (40 runs from 18 Nov to 2 Dec 2026). Dispatch it by hand
+# after a promotion for an immediate answer.
 on:
   schedule:
-    - cron: "7 * * * *"
+    - cron: "7 */6 * * *"
   workflow_dispatch:
 
 permissions:
