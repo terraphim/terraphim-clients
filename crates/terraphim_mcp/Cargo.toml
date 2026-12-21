@@ -1,0 +1,106 @@
+[package]
+name = "terraphim_mcp"
+# Fresh crate, semver 0.x while the MCP edge settles (terraphim-ai#3633).
+version = "3.1.1"
+edition.workspace = true
+rust-version = "1.91"
+authors = ["Terraphim Team <team@terraphim.ai>"]
+description = "The MCP edge of Terraphim: an rmcp server over a terraphim_tools registry, and an rmcp client that imports external MCP tools into one"
+documentation = "https://terraphim.ai"
+homepage = "https://terraphim.ai"
+repository = "https://github.com/terraphim/terraphim-ai"
+keywords = ["mcp", "rmcp", "tools", "knowledge-graph"]
+license = "Apache-2.0"
+
+[features]
+default = ["native", "http-server", "http-client"]
+# The built-in native tools of terraphim_tools and the startup helpers of
+# `server::startup` (profile configuration, project `.terraphim/` merge,
+# knowledge-graph path scorer), as terraphim_mcp_server uses them.
+native = [
+    "terraphim_tools/native",
+    "dep:terraphim_config",
+    "dep:terraphim_file_search",
+    "dep:terraphim_automata",
+    "dep:terraphim_types",
+    "dep:tracing-subscriber",
+    # The harness's `--resources-dir` mode polls for files.
+    "tokio/time",
+    "tokio/fs",
+]
+# The streamable HTTP server transport, served by axum.
+http-server = [
+    "rmcp/transport-streamable-http-server",
+    "dep:axum",
+    "dep:tokio-util",
+    "tokio/net",
+]
+# The streamable HTTP client transport (reqwest with rustls).
+http-client = [
+    "rmcp/transport-streamable-http-client-reqwest",
+    "rmcp/reqwest",
+    "dep:http",
+    "dep:reqwest",
+    "dep:terraphim_types",
+    "terraphim_types/http-client",
+]
+
+[[bin]]
+# The terraphim_mcp_server stand-in that replays terraphim-clients'
+# integration tests over real stdio (tests/mcp_stdio_replay) and serves as the
+# real external MCP server of the client tests.
+name = "terraphim_tools_mcp_harness"
+path = "src/bin/terraphim_tools_mcp_harness/main.rs"
+required-features = ["native"]
+
+[dependencies]
+# rmcp 3.9 is the floor (RUSTSEC-2026-0462); default features are off so
+# chrono stays out of the graph. This is the only crate in the workspace
+# importing rmcp (#3633).
+rmcp = { version = "3.12", default-features = false, features = [
+    "server",
+    "client",
+    "transport-io",
+    "transport-child-process",
+] }
+terraphim_tools = { version = "=3.1.1", path = "../terraphim_tools", default-features = false, features = ["pure"] }
+async-trait = { workspace = true }
+schemars = "1.2"
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { version = "1", default-features = false, features = ["process", "rt", "macros", "rt-multi-thread", "io-std"] }
+tracing = { workspace = true }
+rustls = { workspace = true }
+tracing-subscriber = { version = "0.3", optional = true, default-features = false, features = ["fmt", "env-filter", "ansi"] }
+
+terraphim_config = { version = "=3.1.1", optional = true }
+terraphim_file_search = { version = "=3.1.1", optional = true }
+terraphim_automata = { version = "=3.1.1", optional = true, default-features = false }
+terraphim_types = { version = "=3.1.1", optional = true, default-features = false }
+
+axum = { version = "0.8", optional = true, default-features = false, features = ["tokio", "http1"] }
+tokio-util = { version = "0.7", optional = true, default-features = false }
+# Header types for the streamable HTTP client's custom headers.
+http = { version = "1", optional = true }
+# To build the client that rmcp's streamable HTTP transport uses, and to
+# recognise its transport error (the response size limit). The same reqwest
+# that rmcp uses.
+reqwest = { version = "0.13", optional = true, default-features = false }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+# Checks structured results against the output schemas the server lists.
+jsonschema = { version = "0.28", default-features = false }
+tempfile = { workspace = true }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "fs", "io-util", "io-std", "process"] }
+terraphim_persistence = { version = "=3.1.1", default-features = false, features = ["memory"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+# Points the stdout-isolation test's child at stderr with a safe dup2.
+rustix = { version = "1.1", default-features = false, features = ["std", "stdio"] }
+
+[[test]]
+# Re-executes itself as the MCP server child, so it owns its main: libtest's
+# own output on stdout would otherwise precede the isolation it tests.
+name = "stdout_isolation"
+harness = false

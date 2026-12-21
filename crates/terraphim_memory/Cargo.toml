@@ -1,0 +1,54 @@
+[package]
+name = "terraphim_memory"
+version.workspace = true
+edition.workspace = true
+authors = ["Terraphim Contributors"]
+description = "Terraphim agent memory and learnings as a library: capture, knowledge-graph retrieval, corrections and trust-levelled shared learnings over the terraphim-agent on-disk store"
+documentation = "https://terraphim.ai"
+homepage = "https://terraphim.ai"
+repository = "https://git.terraphim.cloud/terraphim/terraphim-clients"
+keywords = ["terraphim", "memory", "learning", "knowledge-graph", "agent"]
+license = "Apache-2.0"
+license-file = "../../LICENSE-Apache-2.0"
+readme = "README.md"
+
+[features]
+default = ["shared-learning"]
+# Shared learning store (trust levels, suggestion approve/reject). Mirrors the
+# terraphim_agent `shared-learning` feature, which enables this one.
+shared-learning = [
+    "dep:terraphim_middleware",
+    "terraphim_middleware/feedback-loop",
+    "terraphim_rolegraph/kg-integration",
+]
+
+[dependencies]
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# YAML with serde_yaml 0.9 semantics and no unsafe-libyaml (terraphim-ai#3699).
+terraphim_yaml = { version = "=3.1.1" }
+chrono = { workspace = true }
+uuid = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+log = { workspace = true }
+tempfile = { workspace = true }
+dirs = "5.0"
+directories = "5.0"
+glob = "0.3"
+regex = "1.12"
+# kg-integration provides terraphim_types::shared_learning (TrustLevel), which
+# memory and learning results carry with or without the shared-learning store.
+terraphim_types = { version = "=3.1.1", features = ["kg-integration"] }
+terraphim_agent_evolution = { version = "=3.1.1" }
+# fs-traversal: registry terraphim_config 1.20.2 imports parse_markdown_directives_dir, which automata 1.21.1+ gates behind it.
+terraphim_automata = { version = "=3.1.1", features = ["fs-traversal"] }
+terraphim_rolegraph = { version = "=3.1.1" }
+terraphim_hooks = { path = "../terraphim_hooks", version = "=3.1.1" }
+terraphim_middleware = { version = "=3.1.1", optional = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true }

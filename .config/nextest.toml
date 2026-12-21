@@ -1,0 +1,15 @@
+# nextest configuration. Read by every `cargo nextest run`, including the
+# native-ci coverage step `cargo llvm-cov nextest`, which runs nextest's
+# default profile (it passes no --profile and sets no NEXTEST_PROFILE).
+[profile.default]
+# Per-test hang ceiling (#604). A test still running after one period is
+# reported SLOW; after `terminate-after` periods nextest sends SIGTERM to the
+# test's process group (SIGKILL after the grace period) and reports TIMEOUT.
+# 60s x 2 => a stuck test ends at 120s instead of running until the runner's
+# 30-minute step timeout. The slowest test in six green coverage runs
+# (2026-12-02/03) took 13.7s, so this does not bound any healthy test.
+#
+# This ends a stuck test; it does not lengthen any test's allowed run time.
+# Guarded by `nextest_config_bounds_every_test` in
+# crates/terraphim_agent/tests/ci_guards.rs.
+slow-timeout = { period = "60s", terminate-after = 2 }

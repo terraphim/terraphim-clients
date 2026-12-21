@@ -1,0 +1,10 @@
+{
+  "cli_version": "0.0.0-20261201085619-16cbf0d29f5e",
+  "checkpoint_id": "01M8SF5PXTED0TY8ZM4MGRR258",
+  "session_id": "3c70a8f1-7cc6-438f-a6da-a540c2e878ef",
+  "agent": "Claude Code",
+  "turn_id": "c5bdc9650d16",
+  "files_touched": [
+    "hello.py"
+  ]
+}

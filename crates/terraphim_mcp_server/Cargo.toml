@@ -1,0 +1,92 @@
+[package]
+name = "terraphim_mcp_server"
+# 2.0.0: the in-process `McpService` API was removed from the default build
+# (see CHANGELOG.md), so this crate leaves the workspace version line.
+version = "3.1.1"
+edition.workspace = true
+description = "Model Context Protocol (MCP) server for Terraphim AI"
+documentation = "https://terraphim.ai"
+homepage = "https://terraphim.ai"
+repository = "https://github.com/terraphim/terraphim-clients"
+keywords = ["ai", "mcp", "server"]
+license = "Apache-2.0"
+readme = "README.md"
+
+[[bin]]
+name = "terraphim_mcp_server"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+
+clap = { version = "4.5", features = ["derive"] }
+async-trait = { workspace = true }
+# The MCP server is terraphim_mcp over the terraphim_tools registry
+# (terraphim-ai#3633). terraphim_mcp is the only crate that imports rmcp: this
+# crate serves its resources and `agent_*` tools through terraphim_mcp's
+# protocol-free hooks.
+terraphim_mcp = { version = "=3.1.1", path = "../terraphim_mcp" }
+terraphim_tools = { version = "=3.1.1", path = "../terraphim_tools" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+schemars = "1.2"
+terraphim_agent = { path = "../terraphim_agent", version = "=3.1.1", default-features = false }
+
+# Pinned exactly at 0.11.0 (release train 3.0.0, terraphim-ai#3720). This
+# crate does not call fff-search itself: the file tools are terraphim_tools',
+# which pins the same version and applies the bound below. The pin holds this
+# binary on the version that bound was checked against.
+#
+# fff-search 0.10.6+ requires a git2 that patches RUSTSEC-2026-0183/0184. It
+# also reads any file of `FRESH_MMAP_THRESHOLD` (256 KiB on Linux) or more
+# through a fresh `memmap2::Mmap` that no cache budget can refuse, and a
+# concurrent truncation of a mapped file raises SIGBUS (UF-039, #293; upstream
+# https://github.com/dmtrKovalenko/fff/issues/926). The grep code therefore
+# caps `max_file_size` one byte under the 256 KiB threshold on every platform
+# and reports larger files as skipped, so fff-search never maps a searched file.
+# A later release must be re-checked against that path before the pin moves.
+# See MAX_GREP_FILE_SIZE in terraphim_tools' src/tools/native/files.rs.
+fff-search = { version = "=0.11.0" }
+# fs-traversal: registry terraphim_config 1.20.2 imports parse_markdown_directives_dir, which automata 1.21.1+ gates behind it.
+terraphim_automata = { version = "=3.1.1", features = ["tokio-runtime", "fs-traversal"] }
+terraphim_config = { version = "=3.1.1" }
+terraphim_file_search = { version = "=3.1.1" }
+terraphim_service = { version = "=3.1.1" }
+terraphim_types = { version = "=3.1.1" }
+thiserror = { workspace = true }
+
+tokio = { workspace = true, features = ["full"] }
+
+tracing = { workspace = true }
+rustls = { workspace = true }
+
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tokio-util = { version = "0.7" }
+axum = { version = "0.8" }
+
+[features]
+# zlob: disabled by default to avoid Zig compiler dependency in CI/CD
+default = []
+openrouter = ["terraphim_config/openrouter"]
+zlob = ["fff-search/zlob", "terraphim_file_search/zlob"]
+jmap = ["terraphim_middleware/jmap"]
+
+[dev-dependencies]
+ahash = "0.8"
+anyhow = { workspace = true }
+
+regex = "1"
+# Plain HTTP client for the streamable HTTP transport test.
+reqwest = { workspace = true }
+serde_json = { workspace = true }
+
+serial_test = "3.3"
+tempfile = { workspace = true }
+
+terraphim_automata = { version = "=3.1.1" }  # For AutomataPath
+terraphim_config = { version = "=3.1.1" }
+terraphim_middleware = { version = "=3.1.1" }  # For Logseq builder
+terraphim_persistence = { version = "=3.1.1",  features = ["memory"] }
+terraphim_rolegraph = { version = "=3.1.1" }
+terraphim_file_search = { version = "=3.1.1" }
+env_logger = "0.11"

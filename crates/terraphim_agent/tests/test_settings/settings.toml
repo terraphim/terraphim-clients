@@ -1,0 +1,11 @@
+# Test settings for terraphim_agent integration tests
+server_hostname = "127.0.0.1:8000"
+api_endpoint = "http://localhost:8000/api"
+initialized = false
+default_data_path = "/tmp/terraphim_test_data"
+role_config = "/home/alex/projects/terraphim/terraphim-ai/crates/terraphim_agent/tests/test_config.json"
+
+# The plain-file store (ADR-3756 revision 2).
+[profiles.file]
+type = "file"
+root = "/tmp/terraphim_test_data/store"

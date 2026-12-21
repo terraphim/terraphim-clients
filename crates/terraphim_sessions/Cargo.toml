@@ -1,0 +1,113 @@
+[package]
+name = "terraphim_sessions"
+# Pinned ahead of the workspace: #411 requires the 1.23.0 release
+# on the terraphim registry, which is what terraphim_agent depends on.
+version = "3.1.1"
+edition.workspace = true
+description = "Session management for AI coding assistant history - search across Claude Code, Cursor, Aider sessions"
+license = "Apache-2.0"
+authors = ["Terraphim Contributors"]
+documentation = "https://terraphim.ai"
+homepage = "https://terraphim.ai"
+repository = "https://github.com/terraphim/terraphim-ai"
+keywords = ["sessions", "ai", "search", "claude", "cursor"]
+readme = "../../README.md"
+
+[features]
+default = ["terraphim-session-analyzer", "aider-connector", "search-index"]
+
+# Enable terraphim-session-analyzer integration for enhanced parsing
+terraphim-session-analyzer = ["dep:terraphim-session-analyzer"]
+
+# Enable full TSA features including Cursor support
+tsa-full = ["terraphim-session-analyzer", "terraphim-session-analyzer/connectors"]
+
+# Enable Aider session connector
+aider-connector = ["dep:terraphim-markdown-parser"]
+
+# Enable Cline session connector (VS Code extension)
+cline-connector = []
+
+# Enable OpenCode session connector
+opencode-connector = ["dep:rusqlite"]
+
+# Enable Codex (OpenAI) session connector
+codex-connector = []
+
+# Enable Cursor IDE session connector (reads SQLite state.vscdb)
+cursor-connector = ["dep:rusqlite"]
+
+# Enable all extra connectors
+extra-connectors = ["aider-connector", "cline-connector", "opencode-connector", "codex-connector", "cursor-connector"]
+
+# Enable terraphim knowledge graph enrichment
+enrichment = ["terraphim_automata", "terraphim_rolegraph", "terraphim_types"]
+
+# Enable BM25-ranked session search via terraphim_types score module
+search-index = ["terraphim_types"]
+
+# All features
+full = ["tsa-full", "extra-connectors", "enrichment", "search-index"]
+
+[dependencies]
+# Core dependencies
+tokio = { workspace = true, features = ["full"] }
+async-trait = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+chrono = { workspace = true, features = ["serde"] }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+
+
+# Time handling (same as CLA)
+jiff = { version = "0.2", features = ["serde"] }
+
+# File system
+walkdir = "2.4"
+dirs = "5.0"
+tempfile = { workspace = true }
+
+# File watching
+notify = "8.2"
+
+# Required for secret redaction (Refs #178). Always-on baseline.
+# Previously feature-gated via aider-connector; promoted to direct dep
+# because central redaction is a baseline security requirement.
+regex = "1.10"
+
+# Content hashes for the append-only session record log (#580). Same
+# version as terraphim_agent and terraphim_update, so no new crate.
+sha2 = "0.10"
+
+# Feature-gated: SQLite access for Cursor connector
+rusqlite = { version = "0.41", features = ["bundled"], optional = true }
+
+# Feature-gated: Terraphim Session Analyzer
+terraphim-session-analyzer = { version = "=3.1.1", optional = true }
+
+# Feature-gated: Markdown parsing for Aider/Cline connectors
+terraphim-markdown-parser = { version = "=3.1.1", optional = true }
+
+# Feature-gated: Terraphim enrichment (uses published crates.io versions)
+terraphim_automata = { version = "=3.1.1", optional = true }
+terraphim_rolegraph = { version = "=3.1.1", optional = true }
+terraphim_types = { version = "=3.1.1", optional = true }
+
+[dev-dependencies]
+tokio-test = "0.4"
+
+# Property tests for the record log's idempotence and conflict rules (#580).
+# Already in the workspace lock through terraphim_agent.
+proptest = "1"
+
+criterion = { version = "0.8", features = ["html_reports"] }
+
+# NFR bench for the session-search latency claims (ports terraphim-ai#3014
+# into this repo; issue #154).
+[[bench]]
+name = "search_nfr"
+harness = false
+required-features = ["search-index"]

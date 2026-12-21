@@ -1,0 +1,116 @@
+[package]
+name = "terraphim_grep"
+version.workspace = true
+edition.workspace = true
+authors = ["Terraphim AI Team <team@terraphim.ai>"]
+description = "Intelligent hybrid grep with RLM fallback and KG curation"
+documentation = "https://terraphim.ai"
+homepage = "https://terraphim.ai"
+readme = "README.md"
+license = "MIT"
+# Include the canonical license in Cargo package output (#246).
+license-file = "../../LICENSE-MIT"
+repository = "https://git.terraphim.cloud/terraphim/terraphim-clients"
+keywords = ["grep", "search", "knowledge-graph", "rlm"]
+categories = ["development-tools"]
+
+[dependencies]
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+ignore = "0.4"
+cap-std = "4.0.3"
+log.workspace = true
+# Shared self-update backend (R2 manifest + GitHub fallback). Same crate the
+# agent uses; provides `terraphim-grep check-update` / `terraphim-grep update`.
+terraphim_update = { path = "../terraphim_update", version = "=3.1.1" }
+
+# Path deps include `version` so `cargo publish` accepts the manifest. The script
+# `scripts/publish-crates.sh` rewrites these versions at publish time to align with
+# the release version; the field's *presence* is what the publisher requires. The
+# value here must match each crate's currently-declared local version so path
+# resolution succeeds for local builds.
+terraphim_types = { version = "=3.1.1", features = ["http-client"] }
+terraphim_rolegraph = { version = "=3.1.1" }
+# fs-traversal: registry terraphim_config 1.20.2 imports parse_markdown_directives_dir, which automata 1.21.1+ gates behind it.
+terraphim_automata = { version = "=3.1.1", features = ["fs-traversal"] }
+terraphim_service = { version = "=3.1.1", optional = true }
+terraphim_config = { version = "=3.1.1" }
+
+# Pinned exactly at 0.11.0 (release train 3.0.0, terraphim-ai#3720).
+#
+# fff-search 0.10.6+ requires a git2 that patches RUSTSEC-2026-0183/0184. It
+# also reads any file of `FRESH_MMAP_THRESHOLD` (256 KiB on Linux) or more
+# through a fresh `memmap2::Mmap` that no cache budget can refuse, and a
+# concurrent truncation of a mapped file raises SIGBUS (UF-039, #293; upstream
+# https://github.com/dmtrKovalenko/fff/issues/926). The grep code therefore
+# caps `max_file_size` one byte under the 256 KiB threshold on every platform
+# and reports larger files as skipped, so fff-search never maps a searched file.
+# A later release must be re-checked against that path before the pin moves.
+# See MAX_GREP_FILE_SIZE in src/hybrid_searcher.rs and tests/mmap_bound.rs.
+fff-search = { version = "=0.11.0", optional = true }
+
+async-trait.workspace = true
+reqwest = { workspace = true, features = ["json", "rustls"], optional = true }
+parking_lot = "0.12"
+tracing = { workspace = true }
+rustls = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+clap = { version = "4", features = ["derive"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[features]
+# `code-search` ships in the default set so a plain `cargo build`/`cargo install`
+# produces a grep that actually searches file contents. Without it, `search_code`
+# compiles to a no-op stub that returns no matches (see hybrid_searcher.rs).
+# It is also required for the no-KG failover path.
+default = ["llm", "code-search"]
+llm = ["dep:terraphim_service", "dep:reqwest"]
+# Enable fast file-finder code search. This is enabled by default so that
+# terraphim-grep can fall back to plain enhanced grep when no knowledge graph
+# thesaurus is configured.
+code-search = ["dep:fff-search"]
+# Enable OpenRouter provider support (required for live OpenRouter tests against free models)
+openrouter = ["llm", "terraphim_service/openrouter"]
+
+[dev-dependencies]
+tokio-test = "0.4"
+tempfile.workspace = true
+criterion = { version = "0.8", features = ["async_tokio"] }
+terraphim_router = { version = "=3.1.1" }
+
+[[bin]]
+name = "terraphim-grep"
+path = "src/main.rs"
+
+[[bench]]
+name = "hybrid_search"
+harness = false
+required-features = ["code-search"]
+
+# Debian package metadata; consumed by `cargo deb -p terraphim_grep`. Mirrors the
+# pattern in `crates/terraphim_agent/Cargo.toml` for consistency across binaries.
+[package.metadata.deb]
+maintainer = "Terraphim Contributors <team@terraphim.ai>"
+copyright = "2026, Terraphim Contributors"
+license-file = ["../../LICENSE-MIT", "4"]
+extended-description = """
+Terraphim Grep -- intelligent hybrid grep with knowledge-graph boosting and
+LLM fallback. Runs fff-search code retrieval and a knowledge-graph concept
+lookup in parallel, applies KG-aware boosting so chunks matching your thesaurus
+rank above generic matches, and falls back to an LLM only when local sufficiency
+is below threshold. Configured via role JSON; works in search-only mode without
+any API key."""
+depends = "$auto"
+section = "utility"
+priority = "optional"
+assets = [
+    ["target/release/terraphim-grep", "usr/bin/", "755"],
+    ["../../README.md", "usr/share/doc/terraphim-grep/README", "644"],
+    ["RELEASE_NOTES_v1.20.0.md", "usr/share/doc/terraphim-grep/RELEASE_NOTES.md", "644"],
+]

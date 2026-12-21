@@ -1,0 +1,19 @@
+[package]
+name = "terraphim_negative_contribution"
+version = "3.1.1"
+edition.workspace = true
+authors = ["Terraphim AI <team@terraphim.ai>"]
+description = "Static detection of Explicit Deferral Markers (todo!(), unimplemented!()) in Rust source files"
+documentation = "https://terraphim.ai"
+homepage = "https://terraphim.ai"
+license = "Apache-2.0"
+repository = "https://github.com/terraphim/terraphim-ai"
+keywords = ["static-analysis", "code-quality", "edm", "deferral-marker"]
+readme = "../../README.md"
+
+[dependencies]
+terraphim_automata = { version = "=3.1.1" }
+terraphim_types = { version = "=3.1.1" }
+log = { workspace = true }
+
+[dev-dependencies]
