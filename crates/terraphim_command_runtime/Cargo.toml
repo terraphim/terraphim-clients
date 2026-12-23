@@ -1,6 +1,6 @@
 [package]
 name = "terraphim_command_runtime"
-version = "3.1.1"
+version = "3.1.2"
 edition.workspace = true
 authors = ["Terraphim AI <team@terraphim.ai>"]
 description = "Shared command-runtime helpers for Terraphim CLI front-ends (config and role resolution)"
@@ -11,10 +11,10 @@ repository = "https://github.com/terraphim/terraphim-ai"
 readme = "../../README.md"
 
 [dependencies]
-terraphim_config = { version = "=3.1.1" }
-terraphim_persistence = { version = "=3.1.1" }
-terraphim_types = { version = "=3.1.1" }
+terraphim_config = { version = "=3.1.2" }
+terraphim_persistence = { version = "=3.1.2" }
+terraphim_types = { version = "=3.1.2" }
 # Direct dependency only to enable fs-traversal: registry terraphim_config 1.20.2
 # imports parse_markdown_directives_dir, which automata 1.21.1+ gates behind it.
-terraphim_automata = { version = "=3.1.1", features = ["fs-traversal"] }
+terraphim_automata = { version = "=3.1.2", features = ["fs-traversal"] }
 anyhow = { workspace = true }

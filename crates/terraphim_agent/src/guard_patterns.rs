@@ -60,7 +60,15 @@ fn normalize_whitespace(text: &str) -> String {
 /// For a chained or expanding command it is the whitespace-normalised raw text:
 /// the allowlist stage still records the hit, but no concept can exempt it
 /// because the command does not parse as one safe operation.
+///
+/// A Git invocation with global options is rewritten to its canonical
+/// `git <subcommand> ...` form so allowlist concepts such as
+/// `safe_force_push` and `safe_git_unstage` still see it
+/// (terraphim-clients#658).
 fn allowlist_match_text(command: &str) -> String {
+    if let Some(normalized) = normalized_git_text(command) {
+        return normalized;
+    }
     match simple_command_words(command) {
         Some(words) => words.join(" "),
         None => normalize_whitespace(command),
@@ -152,11 +160,715 @@ fn has_flag(word: &str, flag: char) -> bool {
     word.starts_with('-') && !word.starts_with("--") && word[1..].contains(flag)
 }
 
+fn is_git_command(word: &str) -> bool {
+    word.rsplit('/')
+        .next()
+        .map(|name| name == "git")
+        .unwrap_or(false)
+}
+
+/// Git global options that consume the following shell word as their value.
+const GIT_GLOBAL_OPTIONS_WITH_VALUE: &[&str] = &[
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--config-env",
+    "--super-prefix",
+    "--attr-source",
+    "--exec-path",
+];
+
+fn command_basename(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
+}
+
+fn word_is_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c == '_' || c.is_ascii_alphabetic())
+        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+/// Whether a short-option cluster ends in one of `value_flags` with no
+/// attached value, so the next word is that option's value.
+fn short_option_takes_next(word: &str, value_flags: &str) -> bool {
+    if !word.starts_with('-') || word.starts_with("--") {
+        return false;
+    }
+    let mut chars = word.char_indices().skip(1).peekable();
+    while let Some((_, ch)) = chars.next() {
+        if value_flags.contains(ch) {
+            return chars.peek().is_none();
+        }
+    }
+    false
+}
+
+/// Return the index after an option's value word.
+///
+/// The tokeniser keeps a whole command substitution or backtick span in one
+/// word, so an option value is always exactly one word.
+fn option_value_end(words: &[String], option_index: usize) -> usize {
+    (option_index + 2).min(words.len())
+}
+
+/// Consume the rest of a `$(...)` command substitution whose opening
+/// `$(` has already been consumed and pushed.
+///
+/// Quotes, nested substitutions and backticks inside the substitution are
+/// consumed as raw text so an inner `)` or control operator cannot close the
+/// outer command early (terraphim-clients#658).
+fn consume_substitution_tail(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    current: &mut String,
+) {
+    let mut depth = 1usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    while let Some(c) = chars.next() {
+        current.push(c);
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            continue;
+        }
+        if c == '`' {
+            consume_backtick_tail(chars, current);
+            continue;
+        }
+        if c == '$' && chars.peek() == Some(&'(') {
+            current.push(chars.next().expect("peeked '('"));
+            consume_substitution_tail(chars, current);
+            continue;
+        }
+        match c {
+            '\'' if !in_double => in_single = true,
+            '"' => in_double = !in_double,
+            '(' if !in_double => depth += 1,
+            ')' if !in_double => {
+                depth -= 1;
+                if depth == 0 {
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Consume the rest of a backtick span whose opening backtick has already
+/// been consumed and pushed.
+fn consume_backtick_tail(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    current: &mut String,
+) {
+    let mut escaped = false;
+    for c in chars.by_ref() {
+        current.push(c);
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            continue;
+        }
+        if c == '`' {
+            return;
+        }
+    }
+}
+
+/// Collect the command strings run by `$(...)` and backtick substitutions.
+///
+/// Single-quoted text is skipped because the shell does not expand it. A
+/// substitution inside double quotes still runs, and its body may itself
+/// contain quotes or nested substitutions. Returns the raw bodies; callers
+/// parse them recursively.
+fn command_substitutions(segment: &str) -> Vec<String> {
+    let mut substitutions = Vec::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = segment.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        if c == '\\' {
+            if in_double {
+                if let Some(&next) = chars.peek()
+                    && matches!(next, '"' | '\\' | '$' | '`' | '\n')
+                {
+                    chars.next();
+                }
+            } else {
+                chars.next();
+            }
+            continue;
+        }
+        if c == '"' {
+            in_double = !in_double;
+            continue;
+        }
+        if c == '\'' && !in_double {
+            in_single = true;
+            continue;
+        }
+        if (c == '$' || (!in_double && matches!(c, '<' | '>'))) && chars.peek() == Some(&'(') {
+            chars.next();
+            substitutions.push(take_substitution_body(&mut chars));
+            continue;
+        }
+        if c == '`' {
+            substitutions.push(take_backtick_body(&mut chars));
+            continue;
+        }
+    }
+    substitutions
+}
+
+/// Consume a `$(...)` substitution body whose opening `$(` is already
+/// consumed, returning the text inside it without the closing `)`.
+fn take_substitution_body(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+    let mut body = String::new();
+    let mut depth = 1usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    while let Some(c) = chars.next() {
+        if escaped {
+            body.push(c);
+            escaped = false;
+            continue;
+        }
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+            body.push(c);
+            continue;
+        }
+        if c == '\\' {
+            body.push(c);
+            escaped = true;
+            continue;
+        }
+        if c == '`' {
+            body.push(c);
+            body.push_str(&take_backtick_body(chars));
+            body.push('`');
+            continue;
+        }
+        if c == '$' && chars.peek() == Some(&'(') {
+            body.push(c);
+            body.push(chars.next().expect("peeked '('"));
+            body.push_str(&take_substitution_body(chars));
+            body.push(')');
+            continue;
+        }
+        match c {
+            '\'' if !in_double => {
+                in_single = true;
+                body.push(c);
+            }
+            '"' => {
+                in_double = !in_double;
+                body.push(c);
+            }
+            '(' if !in_double => {
+                depth += 1;
+                body.push(c);
+            }
+            ')' if !in_double => {
+                depth -= 1;
+                if depth == 0 {
+                    return body;
+                }
+                body.push(c);
+            }
+            _ => body.push(c),
+        }
+    }
+    body
+}
+
+/// Consume a backtick substitution body whose opening backtick is already
+/// consumed, returning the text inside it.
+fn take_backtick_body(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+    let mut body = String::new();
+    let mut escaped = false;
+    for c in chars.by_ref() {
+        if escaped {
+            body.push(c);
+            escaped = false;
+            continue;
+        }
+        if c == '\\' {
+            body.push(c);
+            escaped = true;
+            continue;
+        }
+        if c == '`' {
+            return body;
+        }
+        body.push(c);
+    }
+    body
+}
+
+/// Skip wrapper options up to the wrapped command. Value-taking options are
+/// followed across their entire shell word span.
+fn skip_wrapper_options(
+    words: &[String],
+    mut index: usize,
+    value_options: &[&str],
+    short_value_flags: &str,
+) -> usize {
+    while let Some(word) = words.get(index) {
+        let word = word.as_str();
+        if word == "--" {
+            index += 1;
+            break;
+        }
+        if word_is_assignment(word) {
+            index += 1;
+            continue;
+        }
+        if !word.starts_with('-') || word == "-" {
+            break;
+        }
+        let takes_next =
+            value_options.contains(&word) || short_option_takes_next(word, short_value_flags);
+        index = if takes_next {
+            option_value_end(words, index)
+        } else {
+            index + 1
+        };
+    }
+    index
+}
+
+/// Quote one already-tokenised argument so re-parsing a synthetic nested
+/// command keeps its word boundary.
+fn quote_nested_argument(word: &str) -> String {
+    format!("'{}'", word.replace('\'', "'\\''"))
+}
+
+/// Append the arguments that follow an `env -S` split string. `env` appends
+/// them to the command produced from the split string, so they must stay
+/// separate shell words when the synthetic command is parsed again.
+fn push_env_split_string(script: &str, trailing: &[String], nested: &mut Vec<String>) {
+    let mut command = script.to_string();
+    for word in trailing {
+        command.push(' ');
+        command.push_str(&quote_nested_argument(word));
+    }
+    nested.push(command);
+}
+
+/// Find an `env -S` split string, including clustered forms such as `-iS`
+/// and attached forms such as `-S'git ...'`. Returns the script and the index
+/// of the first trailing argument word.
+fn env_split_string<'a>(word: &'a str, next: Option<&'a String>) -> Option<(&'a str, usize)> {
+    if word == "-S" || word == "--split-string" {
+        return next.map(|script| (script.as_str(), 1));
+    }
+    if let Some(script) = word.strip_prefix("--split-string=") {
+        return Some((script, 0));
+    }
+    if !word.starts_with('-') || word.starts_with("--") || word == "-" {
+        return None;
+    }
+    let short = &word[1..];
+    let position = short.find('S')?;
+    // Only non-argument env flags (for example -i, -v, -0) may precede S in
+    // a cluster; `-uSOMETHING` is an attached value, not a split string.
+    if !short[..position]
+        .chars()
+        .all(|c| matches!(c, 'i' | 'v' | '0'))
+    {
+        return None;
+    }
+    let attached = &short[position + 1..];
+    if attached.is_empty() {
+        next.map(|script| (script.as_str(), 1))
+    } else {
+        Some((attached, 0))
+    }
+}
+
+fn skip_env_options(words: &[String], mut index: usize, nested: &mut Vec<String>) -> usize {
+    while let Some(word) = words.get(index) {
+        let word = word.as_str();
+        if word == "--" {
+            index += 1;
+            break;
+        }
+        if word_is_assignment(word) {
+            index += 1;
+            continue;
+        }
+        if !word.starts_with('-') || word == "-" {
+            break;
+        }
+        if let Some((script, consumed_next)) = env_split_string(word, words.get(index + 1)) {
+            let trailing_start = index + consumed_next + 1;
+            push_env_split_string(script, &words[trailing_start.min(words.len())..], nested);
+            return words.len();
+        }
+        let takes_next = matches!(
+            word,
+            "--unset"
+                | "--chdir"
+                | "--argv0"
+                | "--block-signal"
+                | "--default-signal"
+                | "--ignore-signal"
+        ) || short_option_takes_next(word, "uCa");
+        index = if takes_next {
+            option_value_end(words, index)
+        } else {
+            index + 1
+        };
+    }
+    index
+}
+
+struct PrefixAnalysis {
+    command: Option<usize>,
+    nested: Vec<String>,
+}
+
+/// Locate the actual command after shell assignments and simple wrappers.
+///
+/// The parser must not mistake a wrapper's option value (`env -u git git`,
+/// `sudo -u git git`) for the executable, nor treat an arbitrary trailing
+/// `git` token as the command (terraphim-clients#658).
+fn analyse_prefixes(words: &[String]) -> PrefixAnalysis {
+    let mut nested = Vec::new();
+    let mut index = 0;
+    while index < words.len() {
+        let word = words[index].as_str();
+        if word_is_assignment(word) {
+            index += 1;
+            continue;
+        }
+        match command_basename(word) {
+            "env" => {
+                index = skip_env_options(words, index + 1, &mut nested);
+            }
+            "command" => {
+                index = skip_wrapper_options(words, index + 1, &[], "");
+            }
+            "sudo" => {
+                index = skip_wrapper_options(
+                    words,
+                    index + 1,
+                    &[
+                        "--user",
+                        "--group",
+                        "--host",
+                        "--prompt",
+                        "--chdir",
+                        "--chroot",
+                        "--role",
+                        "--type",
+                        "--command-timeout",
+                        "--other-user",
+                        "--close-from",
+                    ],
+                    "ughpCDrtTURc",
+                );
+            }
+            "nice" => {
+                index = skip_wrapper_options(words, index + 1, &["--adjustment"], "n");
+            }
+            "nohup" | "setsid" => {
+                index = skip_wrapper_options(words, index + 1, &[], "");
+            }
+            "time" => {
+                index = skip_wrapper_options(words, index + 1, &["--output", "--format"], "of");
+            }
+            "exec" => {
+                index = skip_wrapper_options(words, index + 1, &[], "a");
+            }
+            "timeout" => {
+                index = skip_wrapper_options(words, index + 1, &["--kill-after", "--signal"], "sk");
+                if index < words.len() {
+                    index += 1;
+                }
+            }
+            _ => {
+                return PrefixAnalysis {
+                    command: Some(index),
+                    nested,
+                };
+            }
+        }
+    }
+    PrefixAnalysis {
+        command: None,
+        nested,
+    }
+}
+
+fn git_command_index(words: &[String]) -> Option<usize> {
+    let index = analyse_prefixes(words).command?;
+    is_git_command(&words[index]).then_some(index)
+}
+
+/// Nested command strings carried by shell wrappers (`sh -c`, `env -S`) or
+/// `eval`.
+fn is_shell_name(name: &str) -> bool {
+    matches!(
+        name,
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "fish"
+    )
+}
+
+fn nested_command_strings(words: &[String]) -> Vec<String> {
+    let analysis = analyse_prefixes(words);
+    let mut nested = analysis.nested;
+    let Some(index) = analysis.command else {
+        return nested;
+    };
+    // A shell name and its here-string can be one command word
+    // (`bash<<<'cmd'`). Only inspect the command position, not arguments.
+    if let Some((head, command)) = words[index].split_once("<<<")
+        && is_shell_name(command_basename(head))
+        && !command.is_empty()
+    {
+        nested.push(command.to_string());
+    }
+    let name = command_basename(&words[index]);
+    if is_shell_name(name) {
+        let mut option_index = index + 1;
+        while let Some(option) = words.get(option_index) {
+            let option = option.as_str();
+            if option == "--" {
+                break;
+            }
+            if option.starts_with('-') && !option.starts_with("--") && option[1..].contains('c') {
+                // The command string is the first operand after `-c`; options
+                // such as `-x` and an option terminator `--` may precede it.
+                let mut command_index = option_index + 1;
+                while let Some(word) = words.get(command_index) {
+                    let word = word.as_str();
+                    if word == "--" {
+                        command_index += 1;
+                        break;
+                    }
+                    if word.starts_with('-') && word != "-" {
+                        let takes_next = matches!(word, "-o" | "-O" | "--rcfile" | "--init-file")
+                            || short_option_takes_next(word, "oO");
+                        command_index = if takes_next {
+                            option_value_end(words, command_index)
+                        } else {
+                            command_index + 1
+                        };
+                        continue;
+                    }
+                    break;
+                }
+                if let Some(command) = words.get(command_index) {
+                    nested.push(command.clone());
+                }
+                break;
+            }
+            if option.starts_with('-') || option.starts_with('+') {
+                let takes_next = matches!(
+                    option,
+                    "-o" | "-O" | "+o" | "+O" | "--rcfile" | "--init-file"
+                ) || short_option_takes_next(option, "oO");
+                option_index = if takes_next {
+                    option_value_end(words, option_index)
+                } else {
+                    option_index + 1
+                };
+                continue;
+            }
+            break;
+        }
+        // A here-string feeds the shell's stdin, so its text runs as a
+        // command just like `-c`.
+        for position in index + 1..words.len() {
+            let word = words[position].as_str();
+            if word == "<<<" {
+                if let Some(command) = words.get(position + 1) {
+                    nested.push(command.clone());
+                }
+            } else if let Some(command) = word.strip_prefix("<<<")
+                && !command.is_empty()
+            {
+                nested.push(command.to_string());
+            }
+        }
+    } else if name == "eval" && index + 1 < words.len() {
+        let start = if words.get(index + 1).map(String::as_str) == Some("--") {
+            index + 2
+        } else {
+            index + 1
+        };
+        if start < words.len() {
+            nested.push(words[start..].join(" "));
+        }
+    }
+    nested
+}
+
+/// Split a Git invocation into its subcommand and arguments, skipping global
+/// options such as `-C <dir>`, `-c key=value`, `--git-dir=...`, and
+/// `--work-tree <dir>`.
+fn git_subcommand_from(words: &[String], mut index: usize) -> Option<(&str, &[String])> {
+    while let Some(word) = words.get(index) {
+        let word = word.as_str();
+        if word == "--" {
+            index += 1;
+            break;
+        }
+        if !word.starts_with('-') || word == "-" {
+            break;
+        }
+        let takes_next = matches!(word, "-C" | "-c")
+            || GIT_GLOBAL_OPTIONS_WITH_VALUE.contains(&word)
+            || short_option_takes_next(word, "Cc");
+        index = if takes_next {
+            option_value_end(words, index)
+        } else {
+            index + 1
+        };
+    }
+
+    let subcommand = words.get(index)?;
+    if subcommand.starts_with('-') {
+        return None;
+    }
+    Some((subcommand.as_str(), &words[index + 1..]))
+}
+
+fn git_subcommand(words: &[String]) -> Option<(&str, &[String])> {
+    let index = git_command_index(words)?;
+    git_subcommand_from(words, index + 1)
+}
+
+/// Like `git_subcommand`, but only when `git` is the command itself.
+///
+/// Allowlist concepts require the whole command to be that safe Git
+/// operation, so wrappers such as `sudo` or `ssh` must not be stripped away
+/// and turned into an exemption.
+fn git_subcommand_at_head(words: &[String]) -> Option<(&str, &[String])> {
+    if words.first().map(String::as_str) != Some("git") {
+        return None;
+    }
+    git_subcommand_from(words, 1)
+}
+
+/// Rewrite a Git invocation with global options to its canonical
+/// `git <subcommand> <args...>` spelling. Returns `None` when the words are
+/// not Git or already canonical.
+fn canonical_git_command(words: &[String]) -> Option<String> {
+    let (subcommand, args) = git_subcommand(words)?;
+    let already_canonical = words.first().map(String::as_str) == Some("git")
+        && words.get(1).map(String::as_str) == Some(subcommand);
+    if already_canonical {
+        return None;
+    }
+
+    let mut rebuilt = String::from("git ");
+    rebuilt.push_str(subcommand);
+    for arg in args {
+        rebuilt.push(' ');
+        rebuilt.push_str(arg);
+    }
+    Some(rebuilt)
+}
+
+/// Rewrite a command that starts with `git` and carries global options to
+/// its canonical form for the allowlist stage. Commands with wrappers keep
+/// their prefix so concepts do not exempt the wrapper.
+fn canonical_head_git_command(words: &[String]) -> Option<String> {
+    let (subcommand, args) = git_subcommand_at_head(words)?;
+    if words.get(1).map(String::as_str) == Some(subcommand) {
+        return None;
+    }
+
+    let mut rebuilt = String::from("git ");
+    rebuilt.push_str(subcommand);
+    for arg in args {
+        rebuilt.push(' ');
+        rebuilt.push_str(arg);
+    }
+    Some(rebuilt)
+}
+
+/// Each Git segment with global options rewritten to canonical form, for the
+/// literal destructive dictionary, including nested `sh -c`/`env -S`
+/// command strings.
+fn normalized_git_commands(command: &str) -> Vec<String> {
+    let mut normalized = Vec::new();
+    for segment in split_command_segments(command) {
+        for substitution in command_substitutions(&segment) {
+            normalized.extend(normalized_git_commands(&substitution));
+        }
+        let Some(words) = tokenise_segment(&segment) else {
+            continue;
+        };
+        for nested in nested_command_strings(&words) {
+            normalized.extend(normalized_git_commands(&nested));
+        }
+        if let Some(rebuilt) = canonical_git_command(&words) {
+            normalized.push(rebuilt);
+        }
+    }
+    normalized
+}
+
+/// The whole command with head Git segments carrying global options rewritten
+/// to canonical form, or `None` when no segment changed.
+fn normalized_git_text(command: &str) -> Option<String> {
+    let mut changed = false;
+    let mut segments = Vec::new();
+    for segment in split_command_segments(command) {
+        let words = tokenise_segment(&segment)?;
+        match canonical_head_git_command(&words) {
+            Some(rebuilt) => {
+                changed = true;
+                segments.push(rebuilt);
+            }
+            None => segments.push(segment),
+        }
+    }
+    if changed {
+        Some(segments.join(" "))
+    } else {
+        None
+    }
+}
+
 /// `git checkout -b <name>` / `git checkout --orphan <name>` and nothing else.
 fn is_git_branch_create(words: &[String]) -> bool {
-    matches!(words, [git, checkout, flag, name]
-        if git == "git"
-            && checkout == "checkout"
+    let Some((subcommand, args)) = git_subcommand_at_head(words) else {
+        return false;
+    };
+    matches!(args, [flag, name]
+        if subcommand == "checkout"
             && (flag == "-b" || flag == "--orphan")
             && !name.is_empty()
             && !name.starts_with('-'))
@@ -167,22 +879,26 @@ fn is_git_branch_create(words: &[String]) -> bool {
 /// The paths are optional: `git restore --staged` on its own unstages
 /// nothing, and the shipped allowlist entry is exactly that spelling.
 fn is_git_unstage(words: &[String]) -> bool {
-    words.len() >= 3
-        && words[0] == "git"
-        && words[1] == "restore"
-        && words[2] == "--staged"
-        && !words[2..]
-            .iter()
-            .any(|word| word == "--worktree" || word == "-W")
+    let Some((subcommand, args)) = git_subcommand_at_head(words) else {
+        return false;
+    };
+    subcommand == "restore"
+        && args.first().map(String::as_str) == Some("--staged")
+        && !args.iter().any(|word| {
+            let option = word.split('=').next().unwrap_or(word);
+            matches_long_option(option, "--worktree") || has_flag(word, 'W')
+        })
 }
 
 /// `git clean` restricted to dry-run spellings; any force flag or
 /// `--no-dry-run` revokes the exemption.
 fn is_git_dry_run(words: &[String]) -> bool {
-    if words.len() < 3 || words[0] != "git" || words[1] != "clean" {
+    let Some((subcommand, args)) = git_subcommand_at_head(words) else {
+        return false;
+    };
+    if subcommand != "clean" || args.is_empty() {
         return false;
     }
-    let args = &words[2..];
     let dry_run = args.iter().any(|arg| {
         arg == "--dry-run"
             || (arg.starts_with('-')
@@ -190,21 +906,93 @@ fn is_git_dry_run(words: &[String]) -> bool {
                 && arg[1..].chars().all(|c| "ndx".contains(c))
                 && arg[1..].contains('n'))
     });
-    let force = args
-        .iter()
-        .any(|arg| arg == "--force" || has_flag(arg, 'f'));
-    dry_run && !force && !args.iter().any(|arg| arg == "--no-dry-run")
+    let force = args.iter().any(|arg| {
+        let option = arg.split('=').next().unwrap_or(arg);
+        matches_long_option(option, "--force") || has_flag(arg, 'f')
+    });
+    let no_dry_run = args.iter().any(|arg| {
+        let option = arg.split('=').next().unwrap_or(arg);
+        matches_long_option(option, "--no-dry-run")
+    });
+    dry_run && !force && !no_dry_run
+}
+
+/// `git clean` with a destructive option, including Git's unambiguous
+/// long-option abbreviations (`--f`, `--fo`, `--for`, `--no-d`).
+fn destructive_clean(words: &[String]) -> Option<(&'static str, &'static str)> {
+    let (subcommand, args) = git_subcommand(words)?;
+    if subcommand != "clean" || args.is_empty() {
+        return None;
+    }
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "-e" || arg == "--exclude" {
+            index += 2;
+            continue;
+        }
+        let option = arg.split('=').next().unwrap_or(arg);
+        if arg.starts_with("--exclude=") || (arg.starts_with("-e") && arg.len() > 2) {
+            index += 1;
+            continue;
+        }
+        if matches_long_option(option, "--force") || has_flag(arg, 'f') {
+            return Some((
+                "git clean --force",
+                "Blocked: 'git clean --force' permanently deletes untracked files. Use 'git clean -n' for a dry run first.",
+            ));
+        }
+        if matches_long_option(option, "--no-dry-run") {
+            return Some((
+                "git clean --no-dry-run",
+                "Blocked: 'git clean --no-dry-run' permanently deletes untracked files. Use 'git clean -n' for a dry run first.",
+            ));
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Whether `target` appears as an option, skipping values consumed by
+/// unrelated options (so `git commit -m '--no-verify'` is a message, not the
+/// hook-skipping flag).
+fn git_option_present(
+    args: &[String],
+    target: &str,
+    short_value_flags: &str,
+    long_value_options: &[&str],
+) -> bool {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--" {
+            return false;
+        }
+        if arg == target {
+            return true;
+        }
+        let takes_next =
+            long_value_options.contains(&arg) || short_option_takes_next(arg, short_value_flags);
+        index += if takes_next { 2 } else { 1 };
+    }
+    false
 }
 
 /// `git push --force-with-lease ...` without an explicit unconditional force.
 fn is_force_push_with_lease(words: &[String]) -> bool {
-    words.len() >= 3
-        && words[0] == "git"
-        && words[1] == "push"
-        && words[2] == "--force-with-lease"
-        && !words[2..]
+    let Some((subcommand, args)) = git_subcommand_at_head(words) else {
+        return false;
+    };
+    subcommand == "push"
+        && args.first().is_some_and(|arg| {
+            arg == "--force-with-lease" || arg.starts_with("--force-with-lease=")
+        })
+        && !args
             .iter()
-            .any(|word| word == "--force" || word == "-f")
+            .any(|word| word == "--force" || word.starts_with("--force=") || has_flag(word, 'f'))
 }
 
 /// A path that `safe_tmp_cleanup` may delete.
@@ -355,16 +1143,19 @@ fn is_recursive_force_delete(words: &[String]) -> bool {
 /// `git push origin main:main --force` - where the flag is present but not
 /// preceded by `git push` - were allowed (terraphim-clients#511).
 fn is_unconditional_force_push(words: &[String]) -> bool {
-    if words.len() < 3 || words[0] != "git" || words[1] != "push" {
+    let Some((subcommand, args)) = git_subcommand(words) else {
+        return false;
+    };
+    if subcommand != "push" || args.is_empty() {
         return false;
     }
 
-    for arg in &words[2..] {
+    for arg in args {
         // `--force-with-lease` is conditional, not unconditional.
         if arg == "--force-with-lease" || arg.starts_with("--force-with-lease=") {
             continue;
         }
-        if arg == "--force" || arg == "-f" {
+        if arg == "--force" || arg.starts_with("--force=") || has_flag(arg, 'f') {
             return true;
         }
         // A `+` on the refspec is the other spelling of an unconditional force.
@@ -375,6 +1166,35 @@ fn is_unconditional_force_push(words: &[String]) -> bool {
         }
     }
     false
+}
+
+/// Whether `arg` is a unique long-option spelling of `full`; Git accepts
+/// unambiguous prefixes such as `--har` for `--hard`.
+fn matches_long_option(arg: &str, full: &str) -> bool {
+    arg.len() > 2 && full.starts_with(arg)
+}
+
+/// A destructive `git reset`: `--hard` discards uncommitted changes and
+/// `--merge` can do the same. Only options before `--` are inspected.
+fn destructive_reset(args: &[String]) -> Option<(&'static str, &'static str)> {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if matches_long_option(arg, "--hard") {
+            return Some((
+                "git reset --hard",
+                "Blocked: 'git reset --hard' discards all uncommitted changes. Use 'git stash' to save changes first, or 'git reset --soft' to keep changes staged.",
+            ));
+        }
+        if matches_long_option(arg, "--merge") {
+            return Some((
+                "git reset --merge",
+                "Blocked: 'git reset --merge' can discard uncommitted changes. Use 'git stash' to save changes first, then reset.",
+            ));
+        }
+    }
+    None
 }
 
 /// `find` that deletes what it matches: `-delete`, or `-exec rm`.
@@ -431,23 +1251,42 @@ fn split_command_segments(command: &str) -> Vec<String> {
             escaped = false;
             continue;
         }
+        if !in_single && c == '\\' {
+            current.push(c);
+            escaped = true;
+            continue;
+        }
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+            current.push(c);
+            continue;
+        }
+        if (c == '$' || (!in_double && matches!(c, '<' | '>'))) && chars.peek() == Some(&'(') {
+            current.push(c);
+            current.push(chars.next().expect("peeked '('"));
+            consume_substitution_tail(&mut chars, &mut current);
+            continue;
+        }
+        if c == '`' {
+            current.push(c);
+            consume_backtick_tail(&mut chars, &mut current);
+            continue;
+        }
         match c {
-            '\\' if !in_single => {
-                current.push(c);
-                escaped = true;
-            }
-            '\'' if !in_double => {
-                in_single = !in_single;
+            '\'' => {
+                in_single = true;
                 current.push(c);
             }
-            '"' if !in_single => {
+            '"' => {
                 in_double = !in_double;
                 current.push(c);
             }
-            ';' | '\n' | '\r' if !in_single && !in_double => {
+            ';' | '\n' | '\r' if !in_double => {
                 segments.push(std::mem::take(&mut current));
             }
-            '|' | '&' if !in_single && !in_double => {
+            '|' | '&' if !in_double => {
                 segments.push(std::mem::take(&mut current));
                 // `||` and `&&` are one operator, not two.
                 if matches!(chars.peek(), Some('|') | Some('&')) {
@@ -476,7 +1315,7 @@ fn tokenise_segment(segment: &str) -> Option<Vec<String>> {
     let mut started = false;
     let mut in_single = false;
     let mut in_double = false;
-    let mut chars = segment.chars();
+    let mut chars = segment.chars().peekable();
 
     while let Some(c) = chars.next() {
         if in_single {
@@ -488,6 +1327,19 @@ fn tokenise_segment(segment: &str) -> Option<Vec<String>> {
             continue;
         }
         if in_double {
+            if c == '$' && chars.peek() == Some(&'(') {
+                current.push(c);
+                current.push(chars.next().expect("peeked '('"));
+                started = true;
+                consume_substitution_tail(&mut chars, &mut current);
+                continue;
+            }
+            if c == '`' {
+                current.push(c);
+                started = true;
+                consume_backtick_tail(&mut chars, &mut current);
+                continue;
+            }
             match c {
                 '"' => in_double = false,
                 '\\' => match chars.next() {
@@ -500,6 +1352,19 @@ fn tokenise_segment(segment: &str) -> Option<Vec<String>> {
                 },
                 _ => current.push(c),
             }
+            continue;
+        }
+        if matches!(c, '$' | '<' | '>') && chars.peek() == Some(&'(') {
+            current.push(c);
+            current.push(chars.next().expect("peeked '('"));
+            started = true;
+            consume_substitution_tail(&mut chars, &mut current);
+            continue;
+        }
+        if c == '`' {
+            current.push(c);
+            started = true;
+            consume_backtick_tail(&mut chars, &mut current);
             continue;
         }
         match c {
@@ -550,11 +1415,22 @@ fn tokenise_segment(segment: &str) -> Option<Vec<String>> {
 /// matched together with the reason to report.
 fn destructive_by_shape(command: &str) -> Option<(String, String)> {
     for segment in split_command_segments(command) {
+        for substitution in command_substitutions(&segment) {
+            if let Some(found) = destructive_by_shape(&substitution) {
+                return Some(found);
+            }
+        }
         let Some(words) = tokenise_segment(&segment) else {
             // The segment cannot be tokenised; the literal dictionary still
             // applies to the raw text.
             continue;
         };
+
+        for nested in nested_command_strings(&words) {
+            if let Some(found) = destructive_by_shape(&nested) {
+                return Some(found);
+            }
+        }
 
         if is_recursive_force_delete(&words) && !is_tmp_cleanup(&words) {
             // A cleanup inside a temporary root is exempt (the allowlist's
@@ -565,6 +1441,59 @@ fn destructive_by_shape(command: &str) -> Option<(String, String)> {
                 "rm --recursive --force".to_string(),
                 "Blocked: a recursive forced delete removes files without asking".to_string(),
             ));
+        }
+        if let Some((pattern, reason)) = destructive_clean(&words) {
+            return Some((pattern.to_string(), reason.to_string()));
+        }
+        if let Some((subcommand, args)) = git_subcommand(&words)
+            && subcommand == "reset"
+            && let Some((pattern, reason)) = destructive_reset(args)
+        {
+            return Some((pattern.to_string(), reason.to_string()));
+        }
+        if let Some((subcommand, args)) = git_subcommand(&words) {
+            if subcommand == "checkout" && args.iter().any(|arg| arg == "--") {
+                return Some((
+                    "git checkout --".to_string(),
+                    "Blocked: 'git checkout -- <file>' discards unstaged changes permanently. Use 'git stash' to save changes first.".to_string(),
+                ));
+            }
+            if subcommand == "commit"
+                && git_option_present(
+                    args,
+                    "--no-verify",
+                    "mFCc",
+                    &[
+                        "--message",
+                        "--file",
+                        "--reuse-message",
+                        "--reedit-message",
+                        "--author",
+                        "--date",
+                        "--cleanup",
+                        "--template",
+                        "--trailer",
+                    ],
+                )
+            {
+                return Some((
+                    "git commit --no-verify".to_string(),
+                    "Blocked: 'git commit --no-verify' skips pre-commit hooks that enforce code quality. Fix hook issues instead of bypassing them.".to_string(),
+                ));
+            }
+            if subcommand == "push"
+                && git_option_present(
+                    args,
+                    "--no-verify",
+                    "o",
+                    &["--push-option", "--repo", "--receive-pack", "--exec"],
+                )
+            {
+                return Some((
+                    "git push --no-verify".to_string(),
+                    "Blocked: 'git push --no-verify' skips pre-push hooks that enforce quality checks. Fix hook issues instead of bypassing them.".to_string(),
+                ));
+            }
         }
         if is_unconditional_force_push(&words) {
             return Some((
@@ -601,6 +1530,20 @@ fn allowlist_concept_permits(concept: &str, command: &str) -> bool {
         "safe_tmp_cleanup" => is_tmp_cleanup(&words),
         _ => false,
     }
+}
+
+/// Whether a canonicalised Git command is one of the safe Git operations
+/// the shipped allowlist recognises. Wrappers are not at the head anymore by
+/// the time the nested command is canonicalised, so the concept check has to
+/// run on the canonical command itself.
+fn canonical_git_is_allowlisted(command: &str) -> bool {
+    let Some(words) = simple_command_words(command) else {
+        return false;
+    };
+    is_git_branch_create(&words)
+        || is_git_unstage(&words)
+        || is_git_dry_run(&words)
+        || is_force_push_with_lease(&words)
 }
 
 /// Three-valued guard decision: Allow, Sandbox, or Block
@@ -814,11 +1757,38 @@ impl CommandGuard {
         // The destructive matches are computed once, before the allowlist
         // stage: the allowlist has to know whether the destructive stage would
         // block the command before it may exempt it (terraphim-clients#510).
+        //
+        // Git global options split literal entries such as
+        // `git reset --hard`, so the dictionary and shape checks also run on
+        // each Git segment with its global options stripped
+        // (terraphim-clients#658).
         let destructive_matches = find_matches(command, &self.destructive_thesaurus, false);
+        let mut normalized_destructive_matches = Vec::new();
+        for normalized in normalized_git_commands(command) {
+            if canonical_git_is_allowlisted(&normalized) {
+                continue;
+            }
+            if let Ok(matches) = find_matches(&normalized, &self.destructive_thesaurus, false) {
+                // The canonical form is rebuilt from shell words, so only a
+                // pattern anchored at the start of the canonical command is a
+                // real Git invocation; quoted arguments later in the command
+                // must not be joined into one (terraphim-clients#658).
+                let matches: Vec<_> = matches
+                    .into_iter()
+                    .filter(|found| normalized.starts_with(found.term.as_str()))
+                    .collect();
+                if !matches.is_empty() {
+                    normalized_destructive_matches.push(matches);
+                }
+            }
+        }
+        let shape = destructive_by_shape(command);
+        let shape_blocks = shape.is_some();
         let destructive_blocks = matches!(
             destructive_matches,
             Ok(ref matches) if !matches.is_empty()
-        );
+        ) || !normalized_destructive_matches.is_empty()
+            || shape_blocks;
 
         // Stage 1: allowlist (short-circuits to Allow).
         //
@@ -853,7 +1823,7 @@ impl CommandGuard {
                             &found.normalized_term.value.to_string(),
                             command,
                         );
-                        (literal && !destructive_blocks) || concept
+                        (literal && !destructive_blocks) || (concept && !shape_blocks)
                     })
                     .map(|found| found.term.clone());
 
@@ -903,12 +1873,17 @@ impl CommandGuard {
         // `git push origin +main` share no substring with any entry
         // (terraphim-clients#511). Those are recognised by parsing the
         // command.
-        let shape = destructive_by_shape(command);
         let dictionary_hit = match &destructive_matches {
             Ok(matches) if !matches.is_empty() => Some(matches[0].clone()),
             Ok(_) => None,
             Err(_) => None,
-        };
+        }
+        .or_else(|| {
+            normalized_destructive_matches
+                .first()
+                .and_then(|matches| matches.first())
+                .cloned()
+        });
 
         if let Some(first_match) = dictionary_hit {
             let reason = first_match.normalized_term.url.clone().unwrap_or_else(|| {
@@ -1852,6 +2827,223 @@ mod tests {
                 guard.check(command).decision,
                 GuardDecision::Allow,
                 "{command:?} is a dry run and must stay allowed"
+            );
+        }
+    }
+
+    /// Git global options before the subcommand must not hide a destructive
+    /// operation from the dictionary, shape checks, or the allowlist guard
+    /// (terraphim-clients#658).
+    #[test]
+    fn test_git_global_options_cannot_hide_destructive_commands() {
+        let guard = CommandGuard::new();
+        for command in [
+            "git -C /tmp/repo reset --hard HEAD",
+            "git -C/tmp/repo reset --hard",
+            "git -c core.pager=cat reset --hard HEAD~1",
+            "git --git-dir=/tmp/repo/.git reset --hard",
+            "git --git-dir /tmp/repo/.git --work-tree /tmp/repo reset --merge",
+            "git -p -C /tmp/repo reset HEAD --hard",
+            "git -pC /tmp/repo reset --hard HEAD",
+            "git -C /tmp/repo clean -fd",
+            "git -C /tmp/repo clean --no-dry-run -fdx",
+            "git -C /tmp/repo checkout -- file.txt",
+            "git -C /tmp/repo restore --worktree file.txt",
+            "git -C /tmp/repo commit --no-verify -m 'skip hooks'",
+            "git -C /tmp/repo push --force origin main",
+            "git -C /tmp/repo push origin +main",
+            "git --git-dir /tmp/repo/.git push origin main:main --force",
+            "git checkout -b topic && git -C /tmp/repo reset --hard HEAD",
+            "env git -C /tmp/repo reset --hard HEAD",
+            "command git -C /tmp/repo reset --hard HEAD",
+            "GIT_DIR=/tmp/repo/.git git -C /tmp/repo reset --hard HEAD",
+            "sudo -n git -C /tmp/repo reset --hard HEAD",
+            "git -C /tmp/repo reset --har HEAD",
+            "git reset --har HEAD",
+            "git -C /tmp/repo reset --me HEAD",
+            "git -C /tmp/repo restore --staged -SW f.txt",
+            "git -C /tmp/repo push --force-with-lease -fu origin main",
+            "git push --force-with-lease -fu origin main",
+            "git -C $(echo /tmp/repo) reset --hard HEAD",
+            "git -C `echo /tmp/repo` reset --hard HEAD",
+            "git -C $( (echo /tmp/repo) ) reset --hard HEAD",
+            "git -C $(cd /tmp/repo && pwd) reset --hard HEAD",
+            "git -C $(pwd | head -1) reset --hard HEAD",
+            "git --git-dir=$(echo /tmp/repo/.git) --work-tree=$(echo /tmp/repo) reset --hard HEAD",
+            "env -u git git -C /tmp/repo reset --hard HEAD",
+            "sudo -u git git -C /tmp/repo reset --hard HEAD",
+            "sh -c 'git -C /tmp/repo reset --hard HEAD'",
+            "bash -c \"git -C /tmp/repo reset --hard HEAD\"",
+            "env -S 'git -C /tmp/repo reset --hard HEAD'",
+            "git restore --staged --work f.txt",
+            "git -C /tmp/repo restore --staged --w f.txt",
+            "git clean --for",
+            "git -C /tmp/repo clean --f",
+            "git -C /tmp/repo clean -d --for",
+            "chmod 700 /tmp/file git restore --staged",
+            "chmod 700 /tmp/file git clean -n",
+            "chmod 700 /tmp/file git checkout -b topic",
+            "shred /tmp/file git restore --staged",
+            "git -C $(true \")\" ; echo .) reset --hard HEAD",
+            "git -C $(true \")\" ; echo .) clean -fd",
+            "git -C $(true \")\" ; echo .) restore --worktree file.txt",
+            "git -C $(true \")\" ; echo .) push --force origin main",
+            "git -C $(true \")\" ; echo .) checkout -- file.txt",
+            "git -C $(true \")\" ; echo .) commit --no-verify -m x",
+            "bash -o pipefail -c 'git -C /tmp/repo reset --hard HEAD'",
+            "bash --rcfile /tmp/x -c 'git -C /tmp/repo reset --hard HEAD'",
+            "bash -O extglob -c 'git -C /tmp/repo reset --hard HEAD'",
+            "sh -o errexit -c 'git -C /tmp/repo reset --hard HEAD'",
+            "time -p git -C /tmp/repo reset --hard HEAD",
+            "nohup -- git -C /tmp/repo reset --hard HEAD",
+            "nice --adjustment 5 git -C /tmp/repo reset --hard HEAD",
+            "env --argv0 x git -C /tmp/repo reset --hard HEAD",
+            "git -c clean.requireForce=false clean --no-d",
+            "git -C /tmp/repo clean -n --no-d",
+            "git clean -n --no-dry-run",
+            "echo $(git -C /tmp/repo reset --hard HEAD)",
+            "echo `git -C /tmp/repo reset --hard HEAD`",
+            "echo \"$(git -C /tmp/repo reset --hard HEAD)\"",
+            "echo \"`git -C /tmp/repo reset --hard HEAD`\"",
+            "echo \"$(git -C /tmp/repo clean --for)\"",
+            "echo \"$(git -C /tmp/repo push --force origin main)\"",
+            "echo \"$(git -C /tmp/repo checkout -- file.txt)\"",
+            "sh -c \"$(git -C /tmp/repo reset --hard HEAD)\"",
+            "echo \"$(echo \"$(git -C /tmp/repo reset --hard HEAD)\")\"",
+            "cat <(git -C /tmp/repo reset --hard HEAD)",
+            "echo >(git -C /tmp/repo reset --hard HEAD)",
+            "cat <(git -C /tmp/repo reset --hard; echo done)",
+            "cat <(git -C /tmp/repo clean --for)",
+            "bash <<< 'git -C /tmp/repo reset --hard HEAD'",
+            "sh <<<'git -C /tmp/repo reset --hard HEAD'",
+            "eval $(git -C /tmp/repo reset --hard HEAD)",
+            "cat <(git -C /tmp/repo reset --hard HEAD) && echo done",
+            "env -S 'git -C /tmp/repo' reset --hard HEAD",
+            "env -S 'git' -C /tmp/repo reset --hard HEAD",
+            "env -S'git -C /tmp/repo' reset --hard HEAD",
+            "env -S 'git -C /tmp/repo clean' -fdx",
+            "env -S 'git -C /tmp/repo push' --force origin main",
+            "env -S 'sh -c' 'git -C /tmp/repo reset --hard HEAD'",
+            "env -iS 'git -C /tmp/repo reset --hard HEAD'",
+            "env -vS 'git -C /tmp/repo reset --hard HEAD'",
+            "env -iS 'git -C /tmp/repo clean -fdx'",
+            "env -iS 'git -C /tmp/repo checkout -- file.txt'",
+            "env -iS 'git -C /tmp/repo push --force origin main'",
+            "env -iS 'git -C /tmp/repo restore --worktree file.txt'",
+            "env -iS 'git -C /tmp/repo commit --no-verify -m x'",
+            "env -iS 'git -C /tmp/repo restore --staged -W f.txt'",
+            "env -iS 'git -C /tmp/repo reset --ha HEAD'",
+            "bash -c -- 'git -C /tmp/repo reset --hard HEAD'",
+            "sh -c -- 'git -C /tmp/repo reset --hard HEAD'",
+            "bash -x -c -- 'git -C /tmp/repo reset --hard HEAD'",
+            "sh -o errexit -c -- 'git -C /tmp/repo reset --hard HEAD'",
+            "bash -c -x 'git -C /tmp/repo reset --hard HEAD'",
+            "sh -c -x 'git -C /tmp/repo reset --hard HEAD'",
+            "bash<<<'git -C /tmp/repo reset --hard HEAD'",
+            "sh<<<'git -C /tmp/repo reset --hard HEAD'",
+            "bash<<<\"git -C /tmp/repo reset --hard HEAD\"",
+            "eval -- 'git -C /tmp/repo reset --hard HEAD'",
+            "git commit -m x --no-verify",
+            "git -C /tmp/repo commit -m x --no-verify",
+            "git checkout -q -- file.txt",
+            "git -C /tmp/repo checkout HEAD -- file.txt",
+            "git push origin main --no-verify",
+        ] {
+            assert_eq!(
+                guard.check(command).decision,
+                GuardDecision::Block,
+                "{command:?} is destructive and must be blocked"
+            );
+        }
+    }
+
+    /// A suspicious wrapper is not stripped away to turn a safe Git
+    /// operation into an allowlist exemption (terraphim-clients#658).
+    #[test]
+    fn test_suspicious_prefixes_are_not_allowlisted_away() {
+        let guard = CommandGuard::new();
+        for command in [
+            "sudo git -C /tmp/repo checkout -b topic",
+            "sudo git -C /tmp/repo clean -n",
+            "ssh host git -C /tmp/repo restore --staged f.txt",
+            "sudo -u git git -C /tmp/repo restore --staged f.txt",
+            "sudo -u git git -C /tmp/repo push --force-with-lease origin main",
+        ] {
+            assert_eq!(
+                guard.check(command).decision,
+                GuardDecision::Sandbox,
+                "{command:?} must reach the suspicious stage, not be allowlisted"
+            );
+        }
+        // Wrapped safe Git operations still reach the suspicious stage and
+        // are never allowed through, even when the canonical concept check
+        // recognises the inner command as safe.
+        assert_eq!(
+            guard
+                .check("sudo git -C /tmp/repo restore --staged f.txt")
+                .decision,
+            GuardDecision::Sandbox
+        );
+    }
+
+    /// Safe operations stay allowed when they carry Git global options, and
+    /// their allowlist concepts still see through those options
+    /// (terraphim-clients#658).
+    #[test]
+    fn test_git_global_options_keep_safe_forms_allowed() {
+        let guard = CommandGuard::new();
+        for command in [
+            "git -C /tmp/repo reset --soft HEAD",
+            "git -C /tmp/repo reset --mixed HEAD",
+            "git -C /tmp/repo reset --mi HEAD",
+            "git -C /tmp/repo status",
+            "git -C /tmp/repo push --force-with-lease origin main",
+            "git -C /tmp/repo push origin feature",
+            "git -C /tmp/repo clean -n",
+            "git -C /tmp/repo clean -nd",
+            "git -C /tmp/repo checkout -b topic",
+            "git -C /tmp/repo restore --staged file.txt",
+            "git push --force-with-lease=main origin main",
+            "git -C /tmp/repo push --force-with-lease=main origin main",
+            "git -C /tmp/repo log -- 'git' 'reset' '--hard'",
+            "git -C /tmp/repo status -- 'git' 'clean' '-f'",
+            "git -C /tmp/repo commit -m 'safe' -- 'git' 'clean' '-f'",
+            "git -C /tmp/repo grep 'git' 'reset' '--hard'",
+            "git commit -m '--no-verify'",
+            "git -C /tmp/repo push origin main -o --no-verify",
+            "echo 'bash<<<git -C /tmp/repo reset --hard HEAD'",
+            "env -S 'git -C /tmp/repo push --force-with-lease origin main'",
+            "env -S 'git -C /tmp/repo push --force-with-lease=main origin main'",
+            "env -S 'git -C /tmp/repo restore --staged file.txt'",
+            "env git -C /tmp/repo push --force-with-lease origin main",
+            "env git -C /tmp/repo restore --staged file.txt",
+            "eval -- 'git -C /tmp/repo push --force-with-lease origin main'",
+            "eval -- 'git -C /tmp/repo restore --staged file.txt'",
+            "bash -c -- 'git -C /tmp/repo push --force-with-lease origin main'",
+            "bash -c -- 'git -C /tmp/repo restore --staged file.txt'",
+            "bash<<<'git -C /tmp/repo restore --staged file.txt'",
+            "sh -o errexit -c -- 'git -C /tmp/repo push --force-with-lease origin main'",
+            "command git -C /tmp/repo restore --staged file.txt",
+            "time git -C /tmp/repo restore --staged file.txt",
+            "nice -n 5 git -C /tmp/repo restore --staged file.txt",
+            "git --git-dir=/tmp/repo/.git -c core.pager=cat status",
+            "git --namespace=foo -C /tmp/repo status",
+            "git --namespace foo -C /tmp/repo status",
+            "git --config-env=core.pager=PAGER -C /tmp/repo status",
+            "git --super-prefix=foo/ -C /tmp/repo status",
+            "git --attr-source=HEAD -C /tmp/repo status",
+            "git --exec-path=/usr/lib/git-core -C /tmp/repo status",
+            "env git -C /tmp/repo status",
+            "echo git -C /tmp/repo reset --hard HEAD",
+            "echo '$(git -C /tmp/repo reset --hard HEAD)'",
+            "echo \"$(git -C /tmp/repo status)\"",
+            "echo \"<(git -C /tmp/repo reset --hard HEAD)\"",
+            "echo <(git -C /tmp/repo status)",
+        ] {
+            assert_eq!(
+                guard.check(command).decision,
+                GuardDecision::Allow,
+                "{command:?} is safe and must stay allowed"
             );
         }
     }

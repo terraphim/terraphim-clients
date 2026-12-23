@@ -2,7 +2,7 @@
 name = "terraphim_sessions"
 # Pinned ahead of the workspace: #411 requires the 1.23.0 release
 # on the terraphim registry, which is what terraphim_agent depends on.
-version = "3.1.1"
+version = "3.1.2"
 edition.workspace = true
 description = "Session management for AI coding assistant history - search across Claude Code, Cursor, Aider sessions"
 license = "Apache-2.0"
@@ -86,15 +86,15 @@ sha2 = "0.10"
 rusqlite = { version = "0.41", features = ["bundled"], optional = true }
 
 # Feature-gated: Terraphim Session Analyzer
-terraphim-session-analyzer = { version = "=3.1.1", optional = true }
+terraphim-session-analyzer = { version = "=3.1.2", optional = true }
 
 # Feature-gated: Markdown parsing for Aider/Cline connectors
-terraphim-markdown-parser = { version = "=3.1.1", optional = true }
+terraphim-markdown-parser = { version = "=3.1.2", optional = true }
 
 # Feature-gated: Terraphim enrichment (uses published crates.io versions)
-terraphim_automata = { version = "=3.1.1", optional = true }
-terraphim_rolegraph = { version = "=3.1.1", optional = true }
-terraphim_types = { version = "=3.1.1", optional = true }
+terraphim_automata = { version = "=3.1.2", optional = true }
+terraphim_rolegraph = { version = "=3.1.2", optional = true }
+terraphim_types = { version = "=3.1.2", optional = true }
 
 [dev-dependencies]
 tokio-test = "0.4"

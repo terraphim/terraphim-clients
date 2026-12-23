@@ -18,20 +18,20 @@ path = "src/main.rs"
 
 [dependencies]
 # Core terraphim crates
-terraphim_service = { version = "=3.1.1" }
-terraphim_config = { version = "=3.1.1" }
-terraphim_command_runtime = { path = "../terraphim_command_runtime", version = "=3.1.1" }
-terraphim_types = { version = "=3.1.1" }
+terraphim_service = { version = "=3.1.2" }
+terraphim_config = { version = "=3.1.2" }
+terraphim_command_runtime = { path = "../terraphim_command_runtime", version = "=3.1.2" }
+terraphim_types = { version = "=3.1.2" }
 # fs-traversal: registry terraphim_config 1.20.2 imports parse_markdown_directives_dir, which automata 1.21.1+ gates behind it.
-terraphim_automata = { version = "=3.1.1", features = ["fs-traversal"] }
-terraphim_rolegraph = { version = "=3.1.1" }
-terraphim_settings = { version = "=3.1.1" }
-terraphim_persistence = { version = "=3.1.1" }
-terraphim_update = { path = "../terraphim_update", version = "=3.1.1" }
-terraphim_hooks = { path = "../terraphim_hooks", version = "=3.1.1" }
+terraphim_automata = { version = "=3.1.2", features = ["fs-traversal"] }
+terraphim_rolegraph = { version = "=3.1.2" }
+terraphim_settings = { version = "=3.1.2" }
+terraphim_persistence = { version = "=3.1.2" }
+terraphim_update = { path = "../terraphim_update", version = "=3.1.2" }
+terraphim_hooks = { path = "../terraphim_hooks", version = "=3.1.2" }
 
 # Usage tracking (feature-gated)
-terraphim_usage = { version = "=3.1.1",  optional = true, features = ["cli", "providers"] }
+terraphim_usage = { version = "=3.1.2",  optional = true, features = ["cli", "providers"] }
 
 # CLI framework
 clap = { version = "4.5", features = ["derive", "cargo", "env"] }

@@ -51,7 +51,7 @@ futures = "0.3"
 serde = { workspace = true }
 serde_json = { workspace = true }
 # YAML with serde_yaml 0.9 semantics and no unsafe-libyaml (terraphim-ai#3699).
-terraphim_yaml = { version = "=3.1.1" }
+terraphim_yaml = { version = "=3.1.2" }
 reqwest.workspace = true
 rustls = { workspace = true }
 dotenvy = "0.15"
@@ -62,7 +62,7 @@ log = { workspace = true }
 env_logger = "0.11"
 urlencoding = { version = "2.1", optional = true }
 ahash = "0.8"
-terraphim_update = { path = "../terraphim_update", version = "=3.1.1" }
+terraphim_update = { path = "../terraphim_update", version = "=3.1.2" }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 regex = "1.12"
 glob = "0.3"
@@ -84,27 +84,27 @@ colored = { version = "3.0", optional = true }
 comfy-table = { version = "7.0", optional = true }
 dirs = { version = "5.0" }
 directories = "5.0"
-terraphim_types = { version = "=3.1.1", features = ["http-client"] }
-terraphim_settings = { version = "=3.1.1" }
-terraphim_persistence = { version = "=3.1.1" }
-terraphim_agent_evolution = { version = "=3.1.1" }
-terraphim_config = { version = "=3.1.1" }
-terraphim_grep = { path = "../terraphim_grep", version = "=3.1.1", default-features = false }
-terraphim_command_runtime = { path = "../terraphim_command_runtime", version = "=3.1.1" }
+terraphim_types = { version = "=3.1.2", features = ["http-client"] }
+terraphim_settings = { version = "=3.1.2" }
+terraphim_persistence = { version = "=3.1.2" }
+terraphim_agent_evolution = { version = "=3.1.2" }
+terraphim_config = { version = "=3.1.2" }
+terraphim_grep = { path = "../terraphim_grep", version = "=3.1.2", default-features = false }
+terraphim_command_runtime = { path = "../terraphim_command_runtime", version = "=3.1.2" }
 # fs-traversal: registry terraphim_config 1.20.2 imports parse_markdown_directives_dir, which automata 1.21.1+ gates behind it.
-terraphim_automata = { version = "=3.1.1", features = ["fs-traversal"] }
-terraphim_service = { version = "=3.1.1", default-features = false }
+terraphim_automata = { version = "=3.1.2", features = ["fs-traversal"] }
+terraphim_service = { version = "=3.1.2", default-features = false }
 # Upstream 1.21.3 moved McpToolIndex here; `mcp_tool_index` is now a deprecated
 # re-export shim and lib.rs re-exports the real type. Refs #112.
-terraphim_mcp_search = { version = "=3.1.1" }
-terraphim_middleware = { version = "=3.1.1" }
-terraphim_rolegraph = { version = "=3.1.1" }
+terraphim_mcp_search = { version = "=3.1.2" }
+terraphim_middleware = { version = "=3.1.2" }
+terraphim_rolegraph = { version = "=3.1.2" }
 # Memory and learnings library extracted from this crate (#571). Sibling
 # workspace crate, so a path dep with the registry version for packaging.
-terraphim_memory = { path = "../terraphim_memory", version = "=3.1.1", default-features = false }
-terraphim_hooks = { path = "../terraphim_hooks", version = "=3.1.1" }
-terraphim_tracker = { version = "=3.1.1" }
-terraphim_orchestrator = { version = "=3.1.1" }
+terraphim_memory = { path = "../terraphim_memory", version = "=3.1.2", default-features = false }
+terraphim_hooks = { path = "../terraphim_hooks", version = "=3.1.2" }
+terraphim_tracker = { version = "=3.1.2" }
+terraphim_orchestrator = { version = "=3.1.2" }
 # Session search (#95): depend on the canonical terraphim-registry release.
 # crates.io only has stale terraphim_sessions (<= 1.21.1, no cursor-connector
 # and a broken terraphim-markdown-parser resolution), so the floor is 1.21.2
@@ -112,7 +112,7 @@ terraphim_orchestrator = { version = "=3.1.1" }
 # published package is the release artifact being validated.
 # Sibling workspace crate: must be a path dep, otherwise the workspace compiles
 # two different terraphim_sessions (the local one and a published copy). Refs #112.
-terraphim_sessions = { path = "../terraphim_sessions", version = "=3.1.1", optional = true, features = ["tsa-full", "aider-connector", "codex-connector", "cursor-connector", "search-index"] }
+terraphim_sessions = { path = "../terraphim_sessions", version = "=3.1.2", optional = true, features = ["tsa-full", "aider-connector", "codex-connector", "cursor-connector", "search-index"] }
 
 # Checklist definitions are embedded TOML (src/checklists.rs, data/checklists/*.toml).
 # Already in the workspace dependency tree, so this adds no new compile unit.
