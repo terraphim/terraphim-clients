@@ -2,7 +2,7 @@
 name = "terraphim_mcp_server"
 # 2.0.0: the in-process `McpService` API was removed from the default build
 # (see CHANGELOG.md), so this crate leaves the workspace version line.
-version = "3.1.1"
+version = "3.1.2"
 edition.workspace = true
 description = "Model Context Protocol (MCP) server for Terraphim AI"
 documentation = "https://terraphim.ai"
@@ -25,12 +25,12 @@ async-trait = { workspace = true }
 # (terraphim-ai#3633). terraphim_mcp is the only crate that imports rmcp: this
 # crate serves its resources and `agent_*` tools through terraphim_mcp's
 # protocol-free hooks.
-terraphim_mcp = { version = "=3.1.1", path = "../terraphim_mcp" }
-terraphim_tools = { version = "=3.1.1", path = "../terraphim_tools" }
+terraphim_mcp = { version = "=3.1.2", path = "../terraphim_mcp" }
+terraphim_tools = { version = "=3.1.2", path = "../terraphim_tools" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 schemars = "1.2"
-terraphim_agent = { path = "../terraphim_agent", version = "=3.1.1", default-features = false }
+terraphim_agent = { path = "../terraphim_agent", version = "=3.1.2", default-features = false }
 
 # Pinned exactly at 0.11.0 (release train 3.0.0, terraphim-ai#3720). This
 # crate does not call fff-search itself: the file tools are terraphim_tools',
@@ -48,11 +48,11 @@ terraphim_agent = { path = "../terraphim_agent", version = "=3.1.1", default-fea
 # See MAX_GREP_FILE_SIZE in terraphim_tools' src/tools/native/files.rs.
 fff-search = { version = "=0.11.0" }
 # fs-traversal: registry terraphim_config 1.20.2 imports parse_markdown_directives_dir, which automata 1.21.1+ gates behind it.
-terraphim_automata = { version = "=3.1.1", features = ["tokio-runtime", "fs-traversal"] }
-terraphim_config = { version = "=3.1.1" }
-terraphim_file_search = { version = "=3.1.1" }
-terraphim_service = { version = "=3.1.1" }
-terraphim_types = { version = "=3.1.1" }
+terraphim_automata = { version = "=3.1.2", features = ["tokio-runtime", "fs-traversal"] }
+terraphim_config = { version = "=3.1.2" }
+terraphim_file_search = { version = "=3.1.2" }
+terraphim_service = { version = "=3.1.2" }
+terraphim_types = { version = "=3.1.2" }
 thiserror = { workspace = true }
 
 tokio = { workspace = true, features = ["full"] }
@@ -83,10 +83,10 @@ serde_json = { workspace = true }
 serial_test = "3.3"
 tempfile = { workspace = true }
 
-terraphim_automata = { version = "=3.1.1" }  # For AutomataPath
-terraphim_config = { version = "=3.1.1" }
-terraphim_middleware = { version = "=3.1.1" }  # For Logseq builder
-terraphim_persistence = { version = "=3.1.1",  features = ["memory"] }
-terraphim_rolegraph = { version = "=3.1.1" }
-terraphim_file_search = { version = "=3.1.1" }
+terraphim_automata = { version = "=3.1.2" }  # For AutomataPath
+terraphim_config = { version = "=3.1.2" }
+terraphim_middleware = { version = "=3.1.2" }  # For Logseq builder
+terraphim_persistence = { version = "=3.1.2",  features = ["memory"] }
+terraphim_rolegraph = { version = "=3.1.2" }
+terraphim_file_search = { version = "=3.1.2" }
 env_logger = "0.11"

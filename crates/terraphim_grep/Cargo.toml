@@ -25,19 +25,19 @@ cap-std = "4.0.3"
 log.workspace = true
 # Shared self-update backend (R2 manifest + GitHub fallback). Same crate the
 # agent uses; provides `terraphim-grep check-update` / `terraphim-grep update`.
-terraphim_update = { path = "../terraphim_update", version = "=3.1.1" }
+terraphim_update = { path = "../terraphim_update", version = "=3.1.2" }
 
 # Path deps include `version` so `cargo publish` accepts the manifest. The script
 # `scripts/publish-crates.sh` rewrites these versions at publish time to align with
 # the release version; the field's *presence* is what the publisher requires. The
 # value here must match each crate's currently-declared local version so path
 # resolution succeeds for local builds.
-terraphim_types = { version = "=3.1.1", features = ["http-client"] }
-terraphim_rolegraph = { version = "=3.1.1" }
+terraphim_types = { version = "=3.1.2", features = ["http-client"] }
+terraphim_rolegraph = { version = "=3.1.2" }
 # fs-traversal: registry terraphim_config 1.20.2 imports parse_markdown_directives_dir, which automata 1.21.1+ gates behind it.
-terraphim_automata = { version = "=3.1.1", features = ["fs-traversal"] }
-terraphim_service = { version = "=3.1.1", optional = true }
-terraphim_config = { version = "=3.1.1" }
+terraphim_automata = { version = "=3.1.2", features = ["fs-traversal"] }
+terraphim_service = { version = "=3.1.2", optional = true }
+terraphim_config = { version = "=3.1.2" }
 
 # Pinned exactly at 0.11.0 (release train 3.0.0, terraphim-ai#3720).
 #
@@ -82,7 +82,7 @@ openrouter = ["llm", "terraphim_service/openrouter"]
 tokio-test = "0.4"
 tempfile.workspace = true
 criterion = { version = "0.8", features = ["async_tokio"] }
-terraphim_router = { version = "=3.1.1" }
+terraphim_router = { version = "=3.1.2" }
 
 [[bin]]
 name = "terraphim-grep"

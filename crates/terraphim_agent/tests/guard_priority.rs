@@ -213,6 +213,88 @@ fn destructive_spellings_are_recognised_by_their_shape() {
     }
 }
 
+/// Git global options before the subcommand must not bypass the guard
+/// (terraphim-clients#658).
+#[test]
+fn flag_separated_git_global_options_are_blocked() {
+    for command in [
+        "git -C /tmp/repo reset --hard HEAD",
+        "git -C/tmp/repo reset --hard",
+        "git -c core.pager=cat reset --hard HEAD~1",
+        "git --git-dir=/tmp/repo/.git --work-tree /tmp/repo reset --merge",
+        "git -C /tmp/repo reset HEAD --hard",
+        "git -C /tmp/repo clean -fd",
+        "git -C /tmp/repo checkout -- file.txt",
+        "git -C /tmp/repo restore --worktree file.txt",
+        "git -C /tmp/repo push --force origin main",
+        "git -C /tmp/repo push origin +main",
+        "git checkout -b topic && git -C /tmp/repo reset --hard HEAD",
+        "env git -C /tmp/repo reset --hard HEAD",
+        "GIT_DIR=/tmp/repo/.git git -C /tmp/repo reset --hard HEAD",
+        "sudo -n git -C /tmp/repo reset --hard HEAD",
+        "git -C /tmp/repo reset --har HEAD",
+        "git -C /tmp/repo restore --staged -SW f.txt",
+        "git -C /tmp/repo push --force-with-lease -fu origin main",
+        "git -C $(echo /tmp/repo) reset --hard HEAD",
+        "git -C $( (echo /tmp/repo) ) reset --hard HEAD",
+        "git -C $(cd /tmp/repo && pwd) reset --hard HEAD",
+        "git -C $(pwd | head -1) reset --hard HEAD",
+        "env -u git git -C /tmp/repo reset --hard HEAD",
+        "sudo -u git git -C /tmp/repo reset --hard HEAD",
+        "sh -c 'git -C /tmp/repo reset --hard HEAD'",
+        "bash -c \"git -C /tmp/repo reset --hard HEAD\"",
+        "env -S 'git -C /tmp/repo reset --hard HEAD'",
+        "git -C /tmp/repo restore --staged --work f.txt",
+        "git -C /tmp/repo clean --for",
+        "chmod 700 /tmp/file git restore --staged",
+        "git -C $(true \")\" ; echo .) reset --hard HEAD",
+        "bash -o pipefail -c 'git -C /tmp/repo reset --hard HEAD'",
+        "time -p git -C /tmp/repo reset --hard HEAD",
+        "nohup -- git -C /tmp/repo reset --hard HEAD",
+        "nice --adjustment 5 git -C /tmp/repo reset --hard HEAD",
+        "env --argv0 x git -C /tmp/repo reset --hard HEAD",
+        "git -C /tmp/repo clean -n --no-d",
+    ] {
+        let (code, stdout, _stderr) = run_guard(&["--json"], Some(command));
+        assert_eq!(code, 0, "the JSON output mode always exits 0");
+        let result: serde_json::Value =
+            serde_json::from_str(stdout.trim()).expect("expected JSON decision");
+        assert_eq!(
+            result["decision"], "block",
+            "{command:?} is destructive and must be blocked: {stdout}"
+        );
+    }
+}
+
+/// Safe Git operations remain allowed with global options
+/// (terraphim-clients#658).
+#[test]
+fn safe_git_global_option_forms_stay_allowed() {
+    for command in [
+        "git -C /tmp/repo reset --soft HEAD",
+        "git -C /tmp/repo reset --mixed HEAD",
+        "git -C /tmp/repo status",
+        "git -C /tmp/repo push --force-with-lease origin main",
+        "git -C /tmp/repo clean -n",
+        "git -C /tmp/repo clean -nd",
+        "git -C /tmp/repo checkout -b topic",
+        "git -C /tmp/repo restore --staged file.txt",
+        "git -C /tmp/repo reset --mi HEAD",
+        "git --namespace=foo -C /tmp/repo status",
+        "env git -C /tmp/repo status",
+        "echo git -C /tmp/repo reset --hard HEAD",
+    ] {
+        let (code, stdout, _stderr) = run_guard(&["--json"], Some(command));
+        assert_eq!(code, 0, "the JSON output mode always exits 0");
+        let result: serde_json::Value =
+            serde_json::from_str(stdout.trim()).expect("expected JSON decision");
+        assert_eq!(
+            result["decision"], "allow",
+            "{command:?} is safe and must stay allowed: {stdout}"
+        );
+    }
+}
+
 /// The spellings that are safe stay allowed (terraphim-clients#511).
 #[test]
 fn safe_spellings_stay_allowed() {

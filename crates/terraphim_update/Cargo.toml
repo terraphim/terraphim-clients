@@ -1,6 +1,6 @@
 [package]
 name = "terraphim_update"
-version = "3.1.1"
+version = "3.1.2"
 edition.workspace = true
 authors = ["Terraphim Contributors"]
 description = "Shared auto-update functionality for Terraphim AI binaries"
@@ -13,7 +13,7 @@ readme = "README.md"
 
 [dependencies]
 # HTTPS clients that work without a system CA store.
-terraphim_types = { version = "=3.1.1", default-features = false, features = ["http-client-blocking"] }
+terraphim_types = { version = "=3.1.2", default-features = false, features = ["http-client-blocking"] }
 anyhow = { workspace = true }
 
 thiserror = { workspace = true }

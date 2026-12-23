@@ -28,7 +28,7 @@ thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # YAML with serde_yaml 0.9 semantics and no unsafe-libyaml (terraphim-ai#3699).
-terraphim_yaml = { version = "=3.1.1" }
+terraphim_yaml = { version = "=3.1.2" }
 chrono = { workspace = true }
 uuid = { workspace = true }
 tokio = { workspace = true }
@@ -41,13 +41,13 @@ glob = "0.3"
 regex = "1.12"
 # kg-integration provides terraphim_types::shared_learning (TrustLevel), which
 # memory and learning results carry with or without the shared-learning store.
-terraphim_types = { version = "=3.1.1", features = ["kg-integration"] }
-terraphim_agent_evolution = { version = "=3.1.1" }
+terraphim_types = { version = "=3.1.2", features = ["kg-integration"] }
+terraphim_agent_evolution = { version = "=3.1.2" }
 # fs-traversal: registry terraphim_config 1.20.2 imports parse_markdown_directives_dir, which automata 1.21.1+ gates behind it.
-terraphim_automata = { version = "=3.1.1", features = ["fs-traversal"] }
-terraphim_rolegraph = { version = "=3.1.1" }
-terraphim_hooks = { path = "../terraphim_hooks", version = "=3.1.1" }
-terraphim_middleware = { version = "=3.1.1", optional = true }
+terraphim_automata = { version = "=3.1.2", features = ["fs-traversal"] }
+terraphim_rolegraph = { version = "=3.1.2" }
+terraphim_hooks = { path = "../terraphim_hooks", version = "=3.1.2" }
+terraphim_middleware = { version = "=3.1.2", optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

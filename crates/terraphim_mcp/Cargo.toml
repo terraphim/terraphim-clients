@@ -1,7 +1,7 @@
 [package]
 name = "terraphim_mcp"
 # Fresh crate, semver 0.x while the MCP edge settles (terraphim-ai#3633).
-version = "3.1.1"
+version = "3.1.2"
 edition.workspace = true
 rust-version = "1.91"
 authors = ["Terraphim Team <team@terraphim.ai>"]
@@ -63,7 +63,7 @@ rmcp = { version = "3.12", default-features = false, features = [
     "transport-io",
     "transport-child-process",
 ] }
-terraphim_tools = { version = "=3.1.1", path = "../terraphim_tools", default-features = false, features = ["pure"] }
+terraphim_tools = { version = "=3.1.2", path = "../terraphim_tools", default-features = false, features = ["pure"] }
 async-trait = { workspace = true }
 schemars = "1.2"
 serde_json = { workspace = true }
@@ -73,10 +73,10 @@ tracing = { workspace = true }
 rustls = { workspace = true }
 tracing-subscriber = { version = "0.3", optional = true, default-features = false, features = ["fmt", "env-filter", "ansi"] }
 
-terraphim_config = { version = "=3.1.1", optional = true }
-terraphim_file_search = { version = "=3.1.1", optional = true }
-terraphim_automata = { version = "=3.1.1", optional = true, default-features = false }
-terraphim_types = { version = "=3.1.1", optional = true, default-features = false }
+terraphim_config = { version = "=3.1.2", optional = true }
+terraphim_file_search = { version = "=3.1.2", optional = true }
+terraphim_automata = { version = "=3.1.2", optional = true, default-features = false }
+terraphim_types = { version = "=3.1.2", optional = true, default-features = false }
 
 axum = { version = "0.8", optional = true, default-features = false, features = ["tokio", "http1"] }
 tokio-util = { version = "0.7", optional = true, default-features = false }
@@ -93,7 +93,7 @@ anyhow = { workspace = true }
 jsonschema = { version = "0.28", default-features = false }
 tempfile = { workspace = true }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "fs", "io-util", "io-std", "process"] }
-terraphim_persistence = { version = "=3.1.1", default-features = false, features = ["memory"] }
+terraphim_persistence = { version = "=3.1.2", default-features = false, features = ["memory"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 # Points the stdout-isolation test's child at stderr with a safe dup2.

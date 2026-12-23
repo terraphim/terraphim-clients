@@ -16,7 +16,7 @@ members = [
 ]
 
 [workspace.package]
-version = "3.1.1"
+version = "3.1.2"
 edition = "2024"
 authors = ["Terraphim Team <team@terraphim.ai>"]
 documentation = "https://terraphim.ai"
@@ -46,38 +46,3 @@ panic = "unwind"
 lto = false
 codegen-units = 1
 opt-level = 3
-
-[patch.crates-io]
-# Branch-only (train-3.1): lower-layer train crates at 3.1.1, before they
-# publish. Removed in the release merge to main; train-check --release
-# enforces it.
-terraphim_types = { git = "https://git.terraphim.cloud/terraphim/terraphim-core", branch = "train-3.1" }
-terraphim-markdown-parser = { git = "https://git.terraphim.cloud/terraphim/terraphim-core", branch = "train-3.1" }
-terraphim_automata = { git = "https://git.terraphim.cloud/terraphim/terraphim-core", branch = "train-3.1" }
-terraphim_rolegraph = { git = "https://git.terraphim.cloud/terraphim/terraphim-core", branch = "train-3.1" }
-terraphim_rolegraph_core = { git = "https://git.terraphim.cloud/terraphim/terraphim-core", branch = "train-3.1" }
-terraphim_config = { git = "https://git.terraphim.cloud/terraphim/terraphim-config-persistence", branch = "train-3.1" }
-terraphim_persistence = { git = "https://git.terraphim.cloud/terraphim/terraphim-config-persistence", branch = "train-3.1" }
-terraphim_settings = { git = "https://git.terraphim.cloud/terraphim/terraphim-config-persistence", branch = "train-3.1" }
-terraphim_store_core = { git = "https://git.terraphim.cloud/terraphim/terraphim-config-persistence", branch = "train-3.1" }
-terraphim_store = { git = "https://git.terraphim.cloud/terraphim/terraphim-config-persistence", branch = "train-3.1" }
-terraphim_service = { git = "https://git.terraphim.cloud/terraphim/terraphim-service", branch = "train-3.1" }
-terraphim_middleware = { git = "https://git.terraphim.cloud/terraphim/terraphim-service", branch = "train-3.1" }
-grepapp_haystack = { git = "https://git.terraphim.cloud/terraphim/terraphim-service", branch = "train-3.1" }
-haystack_core = { git = "https://git.terraphim.cloud/terraphim/terraphim-service", branch = "train-3.1" }
-haystack_jmap = { git = "https://git.terraphim.cloud/terraphim/terraphim-service", branch = "train-3.1" }
-terraphim-session-analyzer = { git = "https://git.terraphim.cloud/terraphim/terraphim-service", branch = "train-3.1" }
-terraphim_file_search = { git = "https://git.terraphim.cloud/terraphim/terraphim-service", branch = "train-3.1" }
-terraphim_router = { git = "https://git.terraphim.cloud/terraphim/terraphim-service", branch = "train-3.1" }
-terraphim_spawner = { git = "https://git.terraphim.cloud/terraphim/terraphim-service", branch = "train-3.1" }
-terraphim_usage = { git = "https://git.terraphim.cloud/terraphim/terraphim-service", branch = "train-3.1" }
-terraphim_ccusage = { git = "https://git.terraphim.cloud/terraphim/terraphim-service", branch = "train-3.1" }
-terraphim_agent_evolution = { git = "https://git.terraphim.cloud/terraphim/terraphim-agents", branch = "train-3.1" }
-terraphim_tracker = { git = "https://git.terraphim.cloud/terraphim/terraphim-agents", branch = "train-3.1" }
-terraphim_orchestrator = { git = "https://git.terraphim.cloud/terraphim/terraphim-agents", branch = "train-3.1" }
-terraphim_lockfile = { git = "https://git.terraphim.cloud/terraphim/terraphim-agents", branch = "train-3.1" }
-terraphim_lsp_core = { git = "https://git.terraphim.cloud/terraphim/terraphim-editor", branch = "train-3.1" }
-terraphim_mcp_search = { git = "https://git.terraphim.cloud/terraphim/terraphim-mcp-search", branch = "train-3.1" }
-terraphim_alternatives = { git = "https://git.terraphim.cloud/terraphim/terraphim-editor", branch = "train-3.1" }
-terraphim_lab = { git = "https://git.terraphim.cloud/terraphim/terraphim-editor", branch = "train-3.1" }
-terraphim_yaml = { git = "https://git.terraphim.cloud/terraphim/terraphim-core", branch = "train-3.1" }
