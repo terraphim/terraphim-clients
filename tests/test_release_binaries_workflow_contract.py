@@ -177,7 +177,18 @@ class ReleaseBinariesWorkflowContract(unittest.TestCase):
     def test_release_uses_checked_in_version_and_never_mutates_source(self) -> None:
         text = workflow_text()
         workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())
-        self.assertEqual(workspace["workspace"]["package"]["version"], "3.0.0")
+        version = workspace["workspace"]["package"]["version"]
+        self.assertRegex(version, r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+        lock = tomllib.loads((ROOT / "Cargo.lock").read_text())
+        released = ("terraphim_agent", "terraphim-cli", "terraphim_grep")
+        self.assertEqual(
+            sorted(
+                (package["name"], package["version"])
+                for package in lock["package"]
+                if package["name"] in released and "source" not in package
+            ),
+            sorted((name, version) for name in released),
+        )
         for forbidden in (
             "Set release version",
             "set_section_version",
