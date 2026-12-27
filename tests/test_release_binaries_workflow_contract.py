@@ -412,6 +412,13 @@ class ReleaseBinariesWorkflowContract(unittest.TestCase):
                 name,
             )
 
+    def test_rpm_lifecycle_image_is_pinned(self) -> None:
+        # A moving tag changed the rpm signature policy under a release.
+        block = job_block("build-client-packages")
+        job_env = block[: block.index("steps:")]
+        self.assertRegex(job_env, r"RPM_LIFECYCLE_IMAGE: fedora:44@sha256:[0-9a-f]{64}\n")
+        self.assertEqual(block.count("RPM_LIFECYCLE_IMAGE"), 1)
+
     def test_omarchy_targets_are_required_for_agent_and_grep(self) -> None:
         stage = job_block("seal-release-stage")
         self.assertIn("x86_64-unknown-linux-musl", stage)

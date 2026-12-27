@@ -404,6 +404,9 @@ jobs:
       contents: read
     env:
       SOURCE_DATE_EPOCH: ${{ needs.preflight.outputs.source_date_epoch }}
+      # The RPMs are unsigned, and Fedora 45 and later refuse them in
+      # `rpm -Uvh`. Unpin this when the RPMs are signed.
+      RPM_LIFECYCLE_IMAGE: fedora:44@sha256:15da97ed9aa94dd3d92c3925eb89520f6c80e07ea7ee24cba848d1f8b6912b3e
     # Fail closed: package only the final canonical Linux stage, and only for
     # the stable-version channel supported by the managed-package contract.
     if: >-
