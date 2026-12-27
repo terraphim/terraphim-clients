@@ -389,6 +389,29 @@ class ReleaseBinariesWorkflowContract(unittest.TestCase):
         self.assertIn("--version", block)
         self.assertIn('[ "$reported" = "$VERSION" ]', block)
 
+    def test_qemu_is_installed_only_when_the_runner_lacks_it(self) -> None:
+        # The release-linux runner can be a host without apt-get (issue 706).
+        for name in ("release-binaries.yml", "release-mcp.yml"):
+            text = (WORKFLOW.parent / name).read_text(encoding="utf-8")
+            start = text.index("- name: Install QEMU")
+            step = text[start : text.index("- name: Prove Rosetta", start)]
+            commands = [
+                line.strip()
+                for line in step[step.index("run:") :].splitlines()[1:]
+                if line.strip() and not line.strip().startswith("#")
+            ]
+            self.assertEqual(
+                commands,
+                [
+                    "set -euo pipefail",
+                    "if ! command -v qemu-aarch64-static; then",
+                    "sudo apt-get update -qq",
+                    "sudo apt-get install -y -qq qemu-user-static",
+                    "fi",
+                ],
+                name,
+            )
+
     def test_omarchy_targets_are_required_for_agent_and_grep(self) -> None:
         stage = job_block("seal-release-stage")
         self.assertIn("x86_64-unknown-linux-musl", stage)
