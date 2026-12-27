@@ -167,7 +167,14 @@ jobs:
           --rev 88f49ff79e777bef6d3564531636ee4d3cc2f8d2
       - name: Install QEMU for supported foreign execution
         if: matrix.target == 'aarch64-unknown-linux-musl'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user-static
+        # The self-hosted runner can be a host without apt-get that already has
+        # QEMU, so install it only when it is missing.
+        run: |
+          set -euo pipefail
+          if ! command -v qemu-aarch64-static; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq qemu-user-static
+          fi
       - name: Prove Rosetta for x86_64 verification on Apple Silicon
         if: runner.os == 'macOS' && matrix.target == 'x86_64-apple-darwin'
         run: |
