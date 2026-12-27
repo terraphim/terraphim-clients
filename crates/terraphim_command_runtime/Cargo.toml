@@ -1,6 +1,6 @@
 [package]
 name = "terraphim_command_runtime"
-version = "3.1.2"
+version = "3.1.3"
 edition.workspace = true
 authors = ["Terraphim AI <team@terraphim.ai>"]
 description = "Shared command-runtime helpers for Terraphim CLI front-ends (config and role resolution)"

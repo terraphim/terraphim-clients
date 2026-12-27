@@ -186,3 +186,113 @@ fn thesaurus_results_are_a_superset_of_plain_results_for_mixed_aliases() {
         );
     }
 }
+
+#[test]
+fn cyrillic_queries_prefer_a_whole_canonical_phrase_before_the_result_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let corpus = root.path().join("hay");
+    std::fs::create_dir(&corpus).unwrap();
+    let graph = root.path().join("terms.json");
+    let body = serde_json::json!({
+        "name": "routes",
+        "data": {
+            "рез": {"id": 1, "nterm": "reserve route"},
+            "план в": {"id": 1, "nterm": "reserve route"},
+            "reserve route": {"id": 1, "nterm": "reserve route"},
+            "backup": {"id": 1, "nterm": "reserve route"}
+        }
+    });
+    std::fs::write(&graph, serde_json::to_vec(&body).unwrap()).unwrap();
+    std::fs::write(corpus.join("a.md"), "# Backup and reserve routes\n").unwrap();
+    std::fs::write(corpus.join("b.md"), "РЕЗ и план В\n").unwrap();
+    let line = "İә Reserve Route.";
+    std::fs::write(corpus.join("z.md"), format!("Intro\n{line}\n")).unwrap();
+    for query in ["РЕЗ", "план В", "ПлАн в", "backup", "reserve route"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_terraphim-grep"))
+            .args([query, "--search-only", "--json", "-n", "1", "--thesaurus"])
+            .arg(&graph)
+            .arg("--paths")
+            .arg(&corpus)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{query}: {output:?}");
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let top = &result["chunks"][0];
+        assert_eq!(top["source"], "z.md", "{query}: {result}");
+        assert_eq!(top["line_start"], 2);
+        assert_eq!(top["content"], line);
+    }
+    assert!(sources("РЕЗ", Some(&graph), &corpus).contains(&"b.md".to_string()));
+}
+
+#[test]
+fn numbered_amendment_breaks_identifier_ties_before_the_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let corpus = root.path().join("records");
+    std::fs::create_dir(&corpus).unwrap();
+    let record = "| Amendment, June | ZX9, revision 10. Current address. |";
+    let rows = [
+        "Mention of ZX9",
+        "ZX9 revision 9",
+        "ZX9 rev 10",
+        "ZX9 and XZX9 revision 99",
+        "ZX9, revision 12a",
+        "ZX9, version 22.3",
+        "ZX9, revision 9999999999999999999999999",
+        "ZX9 | Q8 revision 97",
+        record,
+        "ZX9 version 2",
+    ];
+    std::fs::write(corpus.join("updates.md"), rows.join("\n")).unwrap();
+    for limit in ["1", "10"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_terraphim-grep"))
+            .args(["ZX9", "--search-only", "--json", "-n", limit, "--paths"])
+            .arg(&corpus)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let hits = result["chunks"].as_array().unwrap();
+        assert_eq!(hits.len(), limit.parse::<usize>().unwrap());
+        assert_eq!(hits[0]["line_start"], 9, "{hits:?}");
+        assert_eq!(hits[0]["content"], record);
+        if hits.len() == rows.len() {
+            assert_eq!(hits[1]["line_start"], 3);
+            assert_eq!(hits[2]["line_start"], 2);
+            assert_eq!(hits[3]["line_start"], 10);
+        }
+    }
+}
+
+#[test]
+fn newest_revision_ranks_first_across_code_and_documents() {
+    let root = tempfile::tempdir().unwrap();
+    let corpus = root.path().join("records");
+    std::fs::create_dir(&corpus).unwrap();
+    std::fs::write(
+        corpus.join("a.rs"),
+        "// ZX9 revision 1\n// ZX9 revision 3\n",
+    )
+    .unwrap();
+    std::fs::write(corpus.join("z.md"), "ZX9 revision 2\nZX9 revision 4\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_terraphim-grep"))
+        .args(["ZX9", "--search-only", "--json", "--haystack", "all"])
+        .arg("--paths")
+        .arg(&corpus)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let order: Vec<_> = result["chunks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["source"].as_str().unwrap(),
+                c["line_start"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(order, [("z.md", 2), ("a.rs", 2), ("z.md", 1), ("a.rs", 1)]);
+}

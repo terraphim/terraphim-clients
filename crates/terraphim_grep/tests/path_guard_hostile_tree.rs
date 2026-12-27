@@ -171,3 +171,53 @@ async fn plain_tree_still_greps() {
         results.code_results,
     );
 }
+
+#[cfg(unix)]
+fn run_binary(query: &str, options: &[&str], path: &std::path::Path) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_terraphim-grep"))
+        .arg(query)
+        .args(options)
+        .arg("--paths")
+        .arg(path)
+        .env_remove("OPENROUTER_API_KEY")
+        .env_remove("OLLAMA_BASE_URL")
+        .output()
+        .expect("failed to run terraphim-grep")
+}
+
+#[cfg(unix)]
+fn assert_refused(output: &std::process::Output, expected_error: &str) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(stderr.contains(expected_error), "{stderr}");
+}
+
+#[test]
+#[cfg(unix)]
+fn invalid_name_is_refused_by_file_name_search() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, expected_error) = invalid_name_fixture(tmp.path());
+    // A root that does not exist fails earlier here than in a content search.
+    let expected_error = match expected_error {
+        "Cannot inspect search path" => "Cannot resolve search path",
+        other => other,
+    };
+
+    assert_refused(&run_binary("entry", &["--files"], &root), expected_error);
+}
+
+#[test]
+#[cfg(unix)]
+fn a_selected_file_with_an_invalid_name_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root, expected_error) = invalid_name_fixture(tmp.path());
+    // Where the host allows the name, select the file and not its folder.
+    let file = match std::fs::read_dir(root.join("src")) {
+        Ok(mut entries) => entries.next().unwrap().unwrap().path(),
+        Err(_) => root,
+    };
+
+    let output = run_binary("x", &["--search-only", "--haystack", "all"], &file);
+
+    assert_refused(&output, expected_error);
+}

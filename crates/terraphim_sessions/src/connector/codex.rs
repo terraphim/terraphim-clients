@@ -31,7 +31,7 @@
 
 use std::path::PathBuf;
 
-use super::{ConnectorStatus, ImportOptions, SessionConnector};
+use super::{ConnectorStatus, ImportOptions, ImportRecord, SessionConnector};
 use crate::model::{Message, MessageRole, Session, SessionMetadata, TOOL_OUTCOME_UNKNOWN};
 use anyhow::Result;
 use async_trait::async_trait;
@@ -179,7 +179,6 @@ impl SessionConnector for CodexConnector {
         if let Some(path) = self.default_path() {
             if path.exists() {
                 let count = walkdir::WalkDir::new(&path)
-                    .max_depth(4)
                     .follow_links(false)
                     .into_iter()
                     .filter_map(|e| e.ok())
@@ -202,6 +201,15 @@ impl SessionConnector for CodexConnector {
     }
 
     async fn import(&self, options: &ImportOptions) -> Result<Vec<Session>> {
+        self.import_recording(options, &mut ImportRecord::default())
+            .await
+    }
+
+    async fn import_recording(
+        &self,
+        options: &ImportOptions,
+        record: &mut ImportRecord,
+    ) -> Result<Vec<Session>> {
         let path = options
             .path
             .clone()
@@ -210,14 +218,26 @@ impl SessionConnector for CodexConnector {
 
         let mut sessions = Vec::new();
 
-        // Find all JSONL session files
-        for entry in walkdir::WalkDir::new(&path)
-            .max_depth(4)
-            .follow_links(false)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().extension().is_some_and(|ext| ext == "jsonl"))
-        {
+        // Find all JSONL session files; a directory that cannot be walked is
+        // a skipped source like any unreadable file.
+        let mut parse_failures = 0_usize;
+        let mut walk_errors = 0_usize;
+        for entry in walkdir::WalkDir::new(&path).follow_links(false).into_iter() {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    walk_errors += 1;
+                    if let Some(path) = error.path() {
+                        record.report_skipped_source(path.to_path_buf());
+                    }
+                    tracing::debug!("Failed to walk {}: {}", path.display(), error);
+                    continue;
+                }
+            };
+            if entry.path().extension().is_none_or(|ext| ext != "jsonl") {
+                continue;
+            }
+
             if let Some(limit) = options.limit
                 && sessions.len() >= limit
             {
@@ -228,10 +248,19 @@ impl SessionConnector for CodexConnector {
                 Ok(Some(session)) => sessions.push(session),
                 Ok(None) => continue,
                 Err(e) => {
-                    tracing::warn!("Failed to parse {:?}: {}", entry.path(), e);
+                    parse_failures += 1;
+                    record.report_skipped_source(entry.path().to_path_buf());
+                    tracing::debug!("Failed to parse {:?}: {}", entry.path(), e);
                     continue;
                 }
             }
+        }
+
+        if parse_failures > 0 {
+            tracing::warn!("Skipped {parse_failures} unreadable Codex session file(s)");
+        }
+        if walk_errors > 0 {
+            tracing::warn!("Skipped {walk_errors} unreadable Codex session path(s)");
         }
 
         crate::redaction::redact_sessions(&mut sessions);
@@ -443,9 +472,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file_path = dir.path().join("rollout-2025-11-13-test.jsonl");
         let content = [
-            r#"{"timestamp":"2025-11-13T16:26:27.512Z","type":"session_meta","payload":{"id":"test-id","timestamp":"2025-11-13T16:26:27.509Z","cwd":"/home/test","cli_version":"0.46.0"}}"#,
-            r#"{"timestamp":"2025-11-13T16:28:21.445Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Hello world"}]}}"#,
-            r#"{"timestamp":"2025-11-13T16:28:25.123Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"text","text":"Hi there!"}]}}"#,
+            r#"{"timestamp":"2025-11-13T16:26:27.512Z","ordinal":0,"type":"session_meta","payload":{"session_id":"test-id","id":"test-id","timestamp":"2025-11-13T16:26:27.509Z","cwd":"/home/test","originator":"codex_cli_rs","cli_version":"0.46.0","source":"cli","history_mode":"paginated"}}"#,
+            r#"{"timestamp":"2025-11-13T16:28:21.445Z","ordinal":1,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Hello world"}]}}"#,
+            r#"{"timestamp":"2025-11-13T16:28:21.445Z","ordinal":2,"type":"event_msg","payload":{"type":"task_started","turn_id":"rollout-3"}}"#,
+            r#"{"timestamp":"2025-11-13T16:28:25.123Z","ordinal":3,"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"text","text":"Hi there!"}]}}"#,
         ]
         .join("\n");
         tokio::fs::write(&file_path, content).await.unwrap();
@@ -464,6 +494,28 @@ mod tests {
         assert_eq!(session.messages[1].role, MessageRole::Assistant);
         assert_eq!(session.messages[1].content, "Hi there!");
         assert!(session.started_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn import_finds_nested_desktop_subagent_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("2026/12/23/subagents/thread-1");
+        tokio::fs::create_dir_all(&nested).await.unwrap();
+        let file_path = nested.join("rollout-subagent.jsonl");
+        let content = [
+            r#"{"timestamp":"2026-12-23T12:00:00Z","type":"session_meta","payload":{"id":"subagent-id","timestamp":"2026-12-23T12:00:00Z","cwd":"/repo"}}"#,
+            r#"{"timestamp":"2026-12-23T12:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Investigate this"}]}}"#,
+        ]
+        .join("\n");
+        tokio::fs::write(file_path, content).await.unwrap();
+
+        let sessions = CodexConnector
+            .import(&ImportOptions::default().with_path(dir.path().to_path_buf()))
+            .await
+            .unwrap();
+
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "codex:subagent-id");
     }
 
     #[tokio::test]

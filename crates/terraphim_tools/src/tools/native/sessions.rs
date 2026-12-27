@@ -109,10 +109,7 @@ async fn sessions_search(args: Value, ctx: &ToolContext) -> ToolResult {
         seen.insert(key)
     });
 
-    // `search_sessions` keeps every session when none scores above zero;
-    // a session with no BM25 relevance is not a match, so it is dropped.
     let mut ranked = terraphim_sessions::search_sessions(&sessions, &query);
-    ranked.retain(|scored| scored.score() > 0.0);
     ranked.truncate(limit);
     let summary = format!(
         "Found {} sessions matching '{}' among {} sessions",

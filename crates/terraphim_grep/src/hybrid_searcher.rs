@@ -4,6 +4,14 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use terraphim_types::Document;
 
+use crate::collector::{Candidate, RootMatches};
+#[cfg(feature = "code-search")]
+use crate::{
+    collector::Collector,
+    file_list::{CheckedRoot, ListedFile, PICKER_CAPACITY, empty_picker, list_files, picker_over},
+    passages::SearchedRoot,
+};
+
 #[derive(Debug, Clone)]
 pub struct GrepOptions {
     pub haystack: Haystack,
@@ -75,11 +83,51 @@ pub struct HybridResults {
     pub skipped_files: Vec<String>,
 }
 
+/// Whether a search left matching lines out, and how many there are (#676).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SearchTruncation {
+    /// True when at least one matching line was found and not returned.
+    pub truncated: bool,
+    /// Number of matching lines found.
+    pub matches_found: usize,
+    /// True when the search stopped before it had counted every matching line,
+    /// so there are at least `matches_found` of them.
+    pub matches_found_is_lower_bound: bool,
+    /// Number of matching lines the returned chunks stand for. One chunk stands
+    /// for several when their context covers the same lines.
+    pub matches_returned: usize,
+}
+
+/// What the search for the query as one phrase found.
+pub(crate) struct PhraseSearch {
+    pub(crate) results: HybridResults,
+    pub(crate) truncation: SearchTruncation,
+    /// The files that were searched, one entry for each search path that has any
+    /// to search.
+    #[cfg(feature = "code-search")]
+    pub(crate) searched: Vec<SearchedRoot>,
+}
+
 impl HybridResults {
+    /// The code chunks, then the documentation chunks, each in the order that
+    /// the search gave. [`HybridResults::to_chunks_for`] gives one order for both.
     pub fn to_chunks(&self) -> Vec<RetrievedChunk> {
         let mut chunks = Vec::with_capacity(self.code_results.len() + self.doc_results.len());
         chunks.extend(self.code_results.clone());
         chunks.extend(self.doc_results.clone());
+        chunks
+    }
+
+    /// All chunks in the order that the search for `query` gave: highest
+    /// relevance first. If the query names one record, equal scores order by
+    /// revision, highest first. Then they order by path and line.
+    pub fn to_chunks_for(&self, query: &str) -> Vec<RetrievedChunk> {
+        let mut chunks = [self.code_results.as_slice(), &self.doc_results].concat();
+        chunks.sort_by(by_relevance_then_place);
+        if let Some(id) = record_identifier(query) {
+            break_record_ties(&mut chunks, &id, |chunk| chunk);
+        }
         chunks
     }
 
@@ -90,6 +138,16 @@ impl HybridResults {
     pub fn is_empty(&self) -> bool {
         self.code_results.is_empty() && self.doc_results.is_empty() && self.kg_concepts.is_empty()
     }
+}
+
+/// Highest relevance first, then path, then line. Nothing else, such as the
+/// modification time or the scan order, takes part (#676).
+fn by_relevance_then_place(a: &RetrievedChunk, b: &RetrievedChunk) -> std::cmp::Ordering {
+    b.relevance_score
+        .total_cmp(&a.relevance_score)
+        .then_with(|| a.source.cmp(&b.source))
+        .then_with(|| a.line_start.cmp(&b.line_start))
+        .then_with(|| a.line_end.cmp(&b.line_end))
 }
 
 /// Default weight applied to KG matches when boosting a chunk's relevance score.
@@ -105,7 +163,7 @@ const DEFINING_LINE_BONUS: f64 = 0.5;
 /// Upper bound on grep matches ranked for a KG search (#555).
 ///
 /// Ranking happens before the cut to `max_results`, so a small pool would let
-/// retrieval order (frecency, then path) decide which chunks are ever ranked:
+/// retrieval order (path, then line) decide which chunks are ever ranked:
 /// at `-n 5` the concept's own KG file was often never a candidate. The whole
 /// match set is ranked up to this bound, applied per search root. Past it the
 /// own file is a candidate only if retrieval order reaches it. 5000 covers every query measured on
@@ -230,7 +288,13 @@ pub(crate) fn automata_concept_matches(text: &str, concept: &str) -> bool {
     // text whose lowercase form lacks the lowercase concept cannot match. This
     // keeps ranking a large KG candidate pool from building an automaton per
     // chunk per concept when most pairs cannot match.
-    if !text.to_lowercase().contains(&concept.to_lowercase()) {
+    // Match and check byte offsets on the same string. Lowercasing can
+    // change the UTF-8 length of characters before the match.
+    let folded_text = text.to_lowercase();
+    let folded_concept = concept.to_lowercase();
+    let text = folded_text.as_str();
+    let concept = folded_concept.as_str();
+    if !text.contains(concept) {
         return false;
     }
     let role = terraphim_types::RoleName::new("terraphim-grep-kg-boost");
@@ -302,22 +366,35 @@ fn thesaurus_query_concepts(
     }
 }
 
-/// Resolve every alias of an exact KG term independently of display limits.
-/// Compound/free-text queries return no aliases and retain query-parser semantics.
+/// Resolve a whole key only. Deserialised JSON keys can retain capitals
+/// even though NormalizedTermValue constructors use Unicode lower case.
+fn exact_term<'a>(
+    query: &str,
+    thesaurus: &'a terraphim_types::Thesaurus,
+) -> Option<&'a terraphim_types::NormalizedTerm> {
+    let key = terraphim_types::NormalizedTermValue::from(query);
+    if key.as_str().is_empty() {
+        return None;
+    }
+    thesaurus.get(&key).or_else(|| {
+        thesaurus
+            .into_iter()
+            .filter(|(alias, _)| alias.as_str().to_lowercase() == key.as_str())
+            .min_by_key(|(alias, _)| *alias)
+            .map(|(_, term)| term)
+    })
+}
+
+/// Resolve every alias independently of display limits. Compound/free-text
+/// queries retain query-parser semantics unless registered as an exact key.
 fn exact_query_aliases(query: &str, thesaurus: &terraphim_types::Thesaurus) -> Vec<String> {
-    let Ok(matches) = terraphim_automata::find_matches(query.trim(), thesaurus, false) else {
+    let Some(term) = exact_term(query, thesaurus) else {
         return Vec::new();
     };
-    let Some(matched) = matches
-        .into_iter()
-        .find(|m| m.term.eq_ignore_ascii_case(query.trim()))
-    else {
-        return Vec::new();
-    };
-    let canonical = matched.normalized_term.value;
+    let canonical = &term.value;
     let mut aliases: Vec<String> = thesaurus
         .into_iter()
-        .filter(|(_, term)| term.value == canonical)
+        .filter(|(_, term)| &term.value == canonical)
         .map(|(alias, _)| alias.to_string())
         .chain(std::iter::once(canonical.to_string()))
         .filter(|alias| !alias.trim().is_empty())
@@ -422,25 +499,111 @@ pub fn boost_chunks_with_kg(
         chunks.sort_by(|a, b| b.relevance_score.total_cmp(&a.relevance_score));
         return chunks;
     }
-    let weight = DEFAULT_KG_BOOST_WEIGHT;
-    let own_file_bonus = weight * concepts.len() as f64 + DEFINING_LINE_BONUS + 1.0;
     for chunk in chunks.iter_mut() {
-        let mut boost = score_kg_boost(chunk, concepts, weight);
-        if matches_on_defining_line(chunk, concepts) {
-            boost += DEFINING_LINE_BONUS;
-        }
-        if concept_files.contains_source(&chunk.source) {
-            boost += own_file_bonus;
-        }
-        chunk.relevance_score += boost;
+        chunk.relevance_score += kg_boost(chunk, concepts, concept_files, None);
     }
-    chunks.sort_by(|a, b| {
-        b.relevance_score
-            .total_cmp(&a.relevance_score)
-            .then_with(|| a.source.cmp(&b.source))
-            .then_with(|| a.line_start.cmp(&b.line_start))
-    });
+    chunks.sort_by(by_relevance_then_place);
     chunks
+}
+
+/// The whole KG boost of one chunk; see [`boost_chunks_with_kg`]. `canonical` is
+/// the canonical phrase of a query that is an exact thesaurus term (#685).
+fn kg_boost(
+    chunk: &RetrievedChunk,
+    concepts: &[KgConcept],
+    concept_files: &ConceptFiles,
+    canonical: Option<&str>,
+) -> f64 {
+    if concepts.is_empty() && canonical.is_none() {
+        return 0.0;
+    }
+    let weight = DEFAULT_KG_BOOST_WEIGHT;
+    // Each tier dominates all lower tiers combined. Keep the concept's
+    // own file first (#555), then prefer whole canonical content over
+    // alias-only headings or matches in the file name (#685).
+    let phrase_bonus = weight * concepts.len() as f64 + DEFINING_LINE_BONUS + 1.0;
+    let own_file_bonus = if canonical.is_some() {
+        2.0 * phrase_bonus
+    } else {
+        phrase_bonus
+    };
+    let mut boost = score_kg_boost(chunk, concepts, weight);
+    if matches_on_defining_line(chunk, concepts) {
+        boost += DEFINING_LINE_BONUS;
+    }
+    if canonical.is_some_and(|phrase| automata_concept_matches(&chunk.content, phrase)) {
+        boost += phrase_bonus;
+    }
+    if concept_files.contains_source(&chunk.source) {
+        boost += own_file_bonus;
+    }
+    boost
+}
+
+/// Only a single mixed identifier requests a record. Leave free text,
+/// numeric queries and search operators to the normal ranker.
+fn record_identifier(query: &str) -> Option<String> {
+    let id = query.trim();
+    (id.chars().all(char::is_alphanumeric)
+        && id.chars().any(char::is_alphabetic)
+        && id.bytes().any(|b| b.is_ascii_digit()))
+    .then(|| id.to_lowercase())
+}
+
+/// Prefer an explicit revision attached to this identifier on this line.
+/// The amendment label distinguishes a source row from a mention of the
+/// same revision. Neither cue proves the record is authoritative.
+fn record_revision(content: &str, id: &str) -> Option<(u64, bool)> {
+    let text = content.to_lowercase();
+    let mut best = None;
+    for line in text.lines() {
+        for (offset, _) in line.match_indices(id) {
+            let prefix = &line[..offset];
+            if prefix.ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '-') {
+                continue;
+            }
+            let rest = &line[offset + id.len()..];
+            if !rest.starts_with(',') && !rest.starts_with(char::is_whitespace) {
+                continue;
+            }
+            let mut words = rest.strip_prefix(',').unwrap_or(rest).split_whitespace();
+            if !matches!(words.next(), Some("revision" | "rev" | "rev." | "version")) {
+                continue;
+            }
+            let Some(number) = words.next() else { continue };
+            let digits = number
+                .trim_end_matches(|c: char| c.is_ascii_punctuation() && !matches!(c, '-' | '_'));
+            if !digits.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(n) = digits.parse::<u64>() else {
+                continue;
+            };
+            let heading = prefix
+                .trim_end()
+                .trim_end_matches('|')
+                .trim_end()
+                .rsplit(['|', '.', '?', '!', ';'])
+                .next()
+                .unwrap_or_default();
+            let amendment = heading
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|w| w == "amendment");
+            best = best.max(Some((n, amendment)));
+        }
+    }
+    best
+}
+
+/// Orders neighbouring items of equal score by revision, highest first. Items
+/// with the same revision keep their order. `chunk` gives the chunk of an item.
+fn break_record_ties<T>(items: &mut [T], id: &str, chunk: impl Fn(&T) -> &RetrievedChunk) {
+    let score = |item: &T| chunk(item).relevance_score;
+    for tied in items.chunk_by_mut(|a, b| score(a).total_cmp(&score(b)).is_eq()) {
+        tied.sort_by_cached_key(|item| {
+            std::cmp::Reverse(record_revision(&chunk(item).content, id))
+        });
+    }
 }
 
 /// fff-search 0.11.0 `FRESH_MMAP_THRESHOLD` (`src/constants.rs`) at its Linux
@@ -465,20 +628,33 @@ const FRESH_MMAP_THRESHOLD_LINUX: u64 = 256 * 1024;
 #[cfg(feature = "code-search")]
 const MAX_GREP_FILE_SIZE: u64 = FRESH_MMAP_THRESHOLD_LINUX - 1;
 
-/// The text files in `haystack` that `MAX_GREP_FILE_SIZE` kept out of the
-/// search, relative to the picker's root and sorted. Binary files are skipped
-/// by fff-search whatever their size and are not listed.
+/// The content of a searched file. The size limit applies here too, because the
+/// file can have grown since it was listed.
 #[cfg(feature = "code-search")]
-fn skipped_by_size(picker: &fff_search::FilePicker, haystack: Haystack) -> Vec<String> {
-    let mut names: Vec<String> = picker
-        .get_files()
+pub(crate) fn read_searched_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    crate::collector::read_up_to(path, MAX_GREP_FILE_SIZE)
+}
+
+/// Whether the content of a listed file is searched, if the haystack has it.
+#[cfg(feature = "code-search")]
+fn is_searchable(file: &ListedFile) -> bool {
+    !file.is_binary
+        && (1..=MAX_GREP_FILE_SIZE).contains(&file.size)
+        && !is_lockfile_path(&file.relative)
+}
+
+/// The text files in `haystack` that `MAX_GREP_FILE_SIZE` kept out of the
+/// search, relative to the search root and in the order of `files`. Binary
+/// files are never searched whatever their size and are not listed.
+#[cfg(feature = "code-search")]
+fn skipped_by_size(files: &[ListedFile], haystack: Haystack) -> Vec<String> {
+    files
         .iter()
-        .filter(|file| !file.is_binary() && file.size > MAX_GREP_FILE_SIZE)
-        .map(|file| file.relative_path(picker))
+        .filter(|file| !file.is_binary && file.size > MAX_GREP_FILE_SIZE)
+        .map(|file| &file.relative)
         .filter(|path| path_matches_haystack(haystack, path))
-        .collect();
-    names.sort();
-    names
+        .cloned()
+        .collect()
 }
 
 /// A content-cache budget that refuses fff-search's mmap content cache outright.
@@ -505,7 +681,7 @@ fn skipped_by_size(picker: &fff_search::FilePicker, haystack: Haystack) -> Vec<S
 /// `FrecencyTracker::open` still memory-maps an LMDB data file and libgit2 maps
 /// pack files; neither is covered here.
 #[cfg(feature = "code-search")]
-fn no_mmap_budget() -> fff_search::ContentCacheBudget {
+pub(crate) fn no_mmap_budget() -> fff_search::ContentCacheBudget {
     use std::sync::atomic::{AtomicU64, AtomicUsize};
 
     fff_search::ContentCacheBudget {
@@ -564,7 +740,7 @@ fn is_doc_path(path: &str) -> bool {
     extension_lowercase(path).is_some_and(|ext| DOC_EXTENSIONS.contains(&ext.as_str()))
 }
 
-fn is_lockfile_path(path: &str) -> bool {
+pub(crate) fn is_lockfile_path(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     if name.to_ascii_lowercase().ends_with(".lock") {
         return true;
@@ -579,7 +755,7 @@ fn is_lockfile_path(path: &str) -> bool {
 /// ORed by fff-search; everything else is ANDed, which is exactly the shape of
 /// "source extensions, minus lockfiles".
 #[cfg(feature = "code-search")]
-fn haystack_constraints(haystack: Haystack) -> Vec<fff_search::Constraint<'static>> {
+pub(crate) fn haystack_constraints(haystack: Haystack) -> Vec<fff_search::Constraint<'static>> {
     use fff_search::Constraint;
 
     let mut constraints: Vec<Constraint<'static>> = Vec::new();
@@ -617,7 +793,7 @@ fn path_matches_haystack(haystack: Haystack, path: &str) -> bool {
 
 /// The `haystack` label a result carries in JSON output and in the sufficiency
 /// judge's diversity count.
-fn chunk_haystack(haystack: Haystack, path: &str) -> &'static str {
+pub(crate) fn chunk_haystack(haystack: Haystack, path: &str) -> &'static str {
     match haystack {
         Haystack::Code => "code",
         Haystack::Docs => "docs",
@@ -639,7 +815,9 @@ pub struct FileMatch {
 /// This is the filename half of a file lookup: no file content is read and no
 /// chunk machinery runs. Query filters parse the same way as the interactive
 /// picker, so `tgp` matches `terraphim-grep.js`. Results are absolute paths,
-/// sorted by descending score and truncated to `limit` overall.
+/// sorted by descending match score, then by path, and truncated to `limit`
+/// overall. The git state does not change the order (#678). It is read only
+/// for a pattern that filters by it, such as `git:modified`.
 pub async fn search_file_names(
     pattern: &str,
     paths: &[PathBuf],
@@ -647,10 +825,9 @@ pub async fn search_file_names(
 ) -> Result<Vec<FileMatch>, String> {
     #[cfg(feature = "code-search")]
     {
-        use fff_search::{
-            FFFMode, FilePicker, FilePickerOptions, FuzzySearchOptions, PaginationArgs, QueryParser,
-        };
+        use fff_search::{FilePicker, FuzzySearchOptions, PaginationArgs, QueryParser};
 
+        let query = QueryParser::default().parse(pattern);
         let mut matches: Vec<FileMatch> = Vec::new();
 
         for root in paths {
@@ -658,54 +835,51 @@ pub async fn search_file_names(
             // `.` from leaking into every result.
             let root = std::fs::canonicalize(root)
                 .map_err(|e| format!("Cannot resolve search path {}: {e}", root.display()))?;
-            crate::path_guard::reject_hostile_tree(&root)?;
+            let root = CheckedRoot::folder(&root)?;
 
-            let mut picker = FilePicker::new(FilePickerOptions {
-                base_path: root.to_string_lossy().to_string(),
-                mode: FFFMode::Ai,
-                watch: false,
-                cache_budget: Some(no_mmap_budget()),
-                follow_symlinks: false,
-                ..FilePickerOptions::default()
-            })
-            .map_err(|e| format!("FilePicker init failed: {e}"))?;
-
-            picker
-                .collect_files()
-                .map_err(|e| format!("File scan failed: {e}"))?;
-            if picker.get_files().is_empty() {
-                continue;
-            }
-
-            let query = QueryParser::default().parse(pattern);
-            let found = picker.fuzzy_search(
-                &query,
-                None,
-                FuzzySearchOptions {
-                    max_threads: 0,
-                    current_file: None,
-                    // The limit is applied once, over the pooled results of all
-                    // roots. A per-root cap would make the result set the
-                    // per-root top-N rather than the global top-N, so a root
-                    // that sorts lower would be missing from the results
-                    // entirely (terraphim-clients#515). `limit: 0` means "no
-                    // pagination" to fff-search.
-                    pagination: PaginationArgs {
-                        offset: 0,
-                        limit: 0,
+            let mut add_matches = |picker: &FilePicker| {
+                let found = picker.fuzzy_search(
+                    &query,
+                    None,
+                    FuzzySearchOptions {
+                        max_threads: 0,
+                        current_file: None,
+                        // The limit is applied once, over the pooled results of
+                        // all roots. A per-root cap would make the result set
+                        // the per-root top-N rather than the global top-N, so a
+                        // root that sorts lower would be missing from the
+                        // results entirely (terraphim-clients#515). `limit: 0`
+                        // means "no pagination" to fff-search.
+                        pagination: PaginationArgs {
+                            offset: 0,
+                            limit: 0,
+                        },
+                        ..FuzzySearchOptions::default()
                     },
-                    ..FuzzySearchOptions::default()
-                },
-            );
+                );
+                for (item, score) in found.items.iter().zip(found.scores.iter()) {
+                    matches.push(FileMatch {
+                        path: item
+                            .absolute_path(picker, root.path())
+                            .to_string_lossy()
+                            .to_string(),
+                        score: score.total - score.git_status_boost - score.git_recency_boost,
+                    });
+                }
+            };
 
-            for (item, score) in found.items.iter().zip(found.scores.iter()) {
-                matches.push(FileMatch {
-                    path: item
-                        .absolute_path(&picker, &root)
-                        .to_string_lossy()
-                        .to_string(),
-                    score: score.total,
-                });
+            // Made before the walk, so a root that fff-search refuses is not
+            // walked first.
+            let mut picker = empty_picker(&root)?;
+            if query.constraints.iter().any(needs_git_status) {
+                picker
+                    .collect_files()
+                    .map_err(|e| format!("File scan failed: {e}"))?;
+                add_matches(&picker);
+            } else {
+                for files in list_files(root.path()).chunks(PICKER_CAPACITY) {
+                    add_matches(&picker_over(&root, files)?);
+                }
             }
         }
 
@@ -729,6 +903,34 @@ pub async fn search_file_names(
         )
     }
 }
+
+/// Whether evaluating `constraint` needs the git status of the files. Only file
+/// name queries can have such a constraint: `parse_grep_query` reads `git:` as
+/// text.
+#[cfg(feature = "code-search")]
+fn needs_git_status(constraint: &fff_search::Constraint<'_>) -> bool {
+    match constraint {
+        fff_search::Constraint::GitStatus(_) => true,
+        fff_search::Constraint::Not(inner) => needs_git_status(inner),
+        _ => false,
+    }
+}
+
+/// Files searched in one step. A search stops after the steps in which it finds
+/// more matching lines than it may return. A larger step counts larger folders
+/// exactly, a smaller one stops sooner and holds fewer matches in memory.
+#[cfg(feature = "code-search")]
+const FILES_PER_STEP: usize = 512;
+
+/// A search starts with one step and doubles the number it runs at once up to
+/// this one: a common word stops it early, a rare one does not make it wait for
+/// each step in turn. It is a constant, not the number of processors, so the
+/// reported number of matching lines is the same on every host.
+#[cfg(feature = "code-search")]
+const MAX_STEPS_AT_ONCE: usize = 16;
+
+#[cfg(feature = "code-search")]
+const _: () = assert!(FILES_PER_STEP <= PICKER_CAPACITY);
 
 pub struct HybridSearcher {
     role_graph: Arc<tokio::sync::RwLock<terraphim_rolegraph::RoleGraph>>,
@@ -777,6 +979,16 @@ impl HybridSearcher {
         query: &str,
         options: &GrepOptions,
     ) -> Result<HybridResults, String> {
+        Ok(self.search_phrase(query, options).await?.results)
+    }
+
+    /// Like [`HybridSearcher::search`], and also reports whether matching lines
+    /// were left out, and which files were searched.
+    pub(crate) async fn search_phrase(
+        &self,
+        query: &str,
+        options: &GrepOptions,
+    ) -> Result<PhraseSearch, String> {
         let max_results = options.max_results;
         let search_paths = self.search_paths.clone();
         let role_graph = self.role_graph.clone();
@@ -796,16 +1008,24 @@ impl HybridSearcher {
         let kg_concepts: Vec<KgConcept> =
             ranking_concepts.iter().take(max_results).cloned().collect();
         let concept_files = ConceptFiles::from_concepts(&ranking_concepts, &thesaurus);
-        let candidate_limit = if ranking_concepts.is_empty() {
-            max_results
-        } else {
-            KG_CANDIDATE_LIMIT.max(max_results)
-        };
+        let canonical = exact_term(&query_owned, &thesaurus)
+            .map(|term| term.value.as_str().trim())
+            .filter(|phrase| !phrase.is_empty());
+        let record = record_identifier(query);
+        let candidate_limit =
+            if ranking_concepts.is_empty() && canonical.is_none() && record.is_none() {
+                max_results
+            } else {
+                KG_CANDIDATE_LIMIT.max(max_results)
+            };
         let aliases = exact_query_aliases(&query_owned, &thesaurus);
-        let mut all_results = Vec::new();
+        let mut candidates: Vec<Candidate> = Vec::new();
         let mut skipped_files = Vec::new();
+        let mut truncation = SearchTruncation::default();
+        #[cfg(feature = "code-search")]
+        let mut searched = Vec::new();
         for path in search_paths.iter() {
-            let (results, skipped) = Self::search_code(
+            let found = Self::search_code(
                 &query_owned,
                 &aliases,
                 candidate_limit,
@@ -814,8 +1034,12 @@ impl HybridSearcher {
                 options.haystack,
             )
             .await?;
-            all_results.extend(results);
-            skipped_files.extend(skipped);
+            candidates.extend(found.candidates);
+            skipped_files.extend(found.skipped_files);
+            truncation.matches_found += found.matches_found;
+            truncation.matches_found_is_lower_bound |= found.is_lower_bound;
+            #[cfg(feature = "code-search")]
+            searched.extend(found.searched);
         }
 
         // Boost KG matches above generic matches; the boosted score is what the
@@ -823,8 +1047,18 @@ impl HybridSearcher {
         // it did. Truncate to max_results AFTER boosting so the KG-ranked tail
         // survives the candidate cut. The limit is shared across haystacks so
         // `all` cannot return twice the caller asked for.
-        let boosted = boost_chunks_with_kg(all_results, &ranking_concepts, &concept_files);
-        let selected: Vec<RetrievedChunk> = boosted.into_iter().take(max_results).collect();
+        for (chunk, _) in &mut candidates {
+            chunk.relevance_score += kg_boost(chunk, &ranking_concepts, &concept_files, canonical);
+        }
+        candidates.sort_by(|(a, _), (b, _)| by_relevance_then_place(a, b));
+        if let Some(id) = record {
+            break_record_ties(&mut candidates, &id, |(chunk, _)| chunk);
+        }
+        candidates.truncate(max_results);
+        truncation.matches_returned = candidates.iter().map(|(_, lines)| lines).sum();
+        truncation.truncated = truncation.matches_returned < truncation.matches_found;
+        let selected: Vec<RetrievedChunk> =
+            candidates.into_iter().map(|(chunk, _)| chunk).collect();
 
         let (code_results, doc_results) = match options.haystack {
             Haystack::Code => (selected, vec![]),
@@ -834,11 +1068,17 @@ impl HybridSearcher {
                 .partition(|chunk| chunk.haystack == "code"),
         };
 
-        Ok(HybridResults {
+        let results = HybridResults {
             code_results,
             doc_results,
             kg_concepts,
             skipped_files,
+        };
+        Ok(PhraseSearch {
+            results,
+            truncation,
+            #[cfg(feature = "code-search")]
+            searched,
         })
     }
 
@@ -871,7 +1111,11 @@ impl HybridSearcher {
         // node matched the query). Fall back to thesaurus-only matching through
         // `terraphim_automata`, preserving the same Aho-Corasick semantics as the rest of
         // Terraphim rather than using ad-hoc substring matching.
-        Ok(thesaurus_query_concepts(query, thesaurus, limit))
+        Ok(thesaurus_query_concepts(
+            &query.to_lowercase(),
+            thesaurus,
+            limit,
+        ))
     }
 
     async fn search_code(
@@ -881,13 +1125,10 @@ impl HybridSearcher {
         context_lines: usize,
         search_path: PathBuf,
         haystack: Haystack,
-    ) -> Result<(Vec<RetrievedChunk>, Vec<String>), String> {
+    ) -> Result<RootMatches, String> {
         #[cfg(feature = "code-search")]
         {
-            use fff_search::{
-                FFFMode, FilePicker, FilePickerOptions, GrepMode, GrepSearchOptions,
-                parse_grep_query,
-            };
+            use fff_search::parse_grep_query;
 
             let metadata = std::fs::symlink_metadata(&search_path).map_err(|error| {
                 format!(
@@ -911,74 +1152,32 @@ impl HybridSearcher {
             } else {
                 None
             };
-            let guarded_path = selected_file.as_deref().unwrap_or(&search_path);
-            crate::path_guard::reject_hostile_tree(guarded_path)?;
-            let base_path = if selected_file.is_some() {
-                guarded_path
-                    .parent()
-                    .ok_or("Search file has no parent directory")?
-            } else {
-                &search_path
+            let root = match &selected_file {
+                Some(file) => CheckedRoot::parent_of_file(file)?,
+                None => CheckedRoot::folder(&search_path)?,
             };
 
-            let mut picker = FilePicker::new(FilePickerOptions {
-                base_path: base_path.to_string_lossy().to_string(),
-                mode: FFFMode::Ai,
-                watch: false,
-                // See `no_mmap_budget` -- UF-039 / #293.
-                cache_budget: Some(no_mmap_budget()),
-                // Asserted rather than inherited from `FilePickerOptions::default()`
-                // so that reasoning about which entries fff-search will index rests
-                // on a value this crate states, not on an upstream default that a
-                // minor release could change. Refs #293.
-                follow_symlinks: false,
-                ..FilePickerOptions::default()
-            })
-            .map_err(|e| format!("FilePicker init failed: {}", e))?;
+            // Made before the walk, so a root that fff-search refuses is not
+            // walked first.
+            let mut picker = empty_picker(&root)?;
+            let base_path = picker.base_path().to_path_buf();
+            let new_collector = || Collector {
+                base: &base_path,
+                haystack,
+                context_lines,
+                max_file_size: MAX_GREP_FILE_SIZE,
+                limit,
+                found: RootMatches::default(),
+            };
 
             if let Some(file) = &selected_file {
+                let mut collector = new_collector();
                 picker
                     .add_new_file(file)
                     .ok_or_else(|| format!("Cannot index selected file: {}", file.display()))?;
-            } else {
-                picker
-                    .collect_files()
-                    .map_err(|e| format!("File scan failed: {}", e))?;
-            }
-
-            if picker.get_files().is_empty() {
-                return Ok((vec![], vec![]));
-            }
-
-            let options = GrepSearchOptions {
-                max_file_size: MAX_GREP_FILE_SIZE,
-                max_matches_per_file: 200,
-                smart_case: true,
-                file_offset: 0,
-                page_limit: limit,
-                mode: GrepMode::PlainText,
-                time_budget_ms: 0,
-                before_context: context_lines,
-                after_context: context_lines,
-                classify_definitions: false,
-                ..GrepSearchOptions::default()
-            };
-
-            // One result per pattern group; see `alias_grep_patterns`.
-            let grep_groups =
-                |groups: Vec<Vec<String>>, constraints: &[fff_search::Constraint<'_>]| {
-                    groups
-                        .iter()
-                        .map(|group| {
-                            let patterns: Vec<&str> = group.iter().map(String::as_str).collect();
-                            picker.multi_grep(&patterns, constraints, &options)
-                        })
-                        .collect::<Vec<_>>()
-                };
-            let results = if let Some(file) = &selected_file {
                 let source = file.file_name().unwrap_or_default().to_string_lossy();
                 if !path_matches_haystack(haystack, &source) {
-                    return Ok((vec![], vec![]));
+                    return Ok(RootMatches::default());
                 }
                 if aliases.is_empty() {
                     let mut fff_query = parse_grep_query(query);
@@ -1011,69 +1210,100 @@ impl HybridSearcher {
                                 .is_empty();
                         }
                         if !matched {
-                            return Ok((vec![], vec![]));
+                            return Ok(RootMatches::default());
                         }
                         fff_query.constraints.clear();
                     }
-                    vec![picker.grep(&fff_query, &options)]
+                    let result = picker.grep(&fff_query, &collector.grep_options());
+                    collector.add_results(&picker, vec![result]);
                 } else {
-                    grep_groups(alias_grep_patterns(query, aliases), &[])
+                    let groups = alias_grep_patterns(query, aliases);
+                    collector.add_pattern_groups(&picker, &groups, &[]);
                 }
+                let mut files: Vec<ListedFile> = picker
+                    .get_files()
+                    .iter()
+                    .map(|file| ListedFile {
+                        relative: file.relative_path(&picker),
+                        size: file.size,
+                        is_binary: file.is_binary(),
+                    })
+                    .collect();
+                let skipped_files = skipped_by_size(&files, haystack);
+                files.retain(is_searchable);
+                return Ok(RootMatches {
+                    skipped_files,
+                    searched: Some(SearchedRoot {
+                        root,
+                        // The file has passed the haystack above. A second look
+                        // together with the filters of the query would let it
+                        // pass a filter such as `*.md`: fff-search joins
+                        // extensions with "or".
+                        haystack: Haystack::All,
+                        files,
+                    }),
+                    ..collector.found
+                });
+            }
+
+            let parsed = parse_grep_query(query);
+            let mut constraints: Vec<fff_search::Constraint<'_>> = haystack_constraints(haystack);
+            constraints.extend(parsed.constraints.iter().cloned());
+            let groups: Vec<Vec<String>> = if aliases.is_empty() {
+                vec![vec![parsed.grep_text()]]
             } else {
-                let parsed = parse_grep_query(query);
-                let mut constraints: Vec<fff_search::Constraint<'_>> =
-                    haystack_constraints(haystack);
-                constraints.extend(parsed.constraints.iter().cloned());
-                let grep_text = parsed.grep_text();
-                let pattern_groups: Vec<Vec<String>> = if aliases.is_empty() {
-                    vec![vec![grep_text]]
-                } else {
-                    alias_grep_patterns(query, aliases)
-                };
-                if pattern_groups.iter().flatten().all(|p| p.is_empty()) {
-                    return Ok((vec![], vec![]));
-                }
-                grep_groups(pattern_groups, &constraints)
+                alias_grep_patterns(query, aliases)
+            };
+            if groups.iter().flatten().all(|p| p.is_empty()) {
+                return Ok(RootMatches::default());
+            }
+
+            let mut files = list_files(&base_path);
+            let skipped_files = skipped_by_size(&files, haystack);
+            files.retain(is_searchable);
+            let search_step = |step: &[ListedFile]| -> Result<RootMatches, String> {
+                let picker = picker_over(&root, step)?;
+                let mut collector = new_collector();
+                collector.add_pattern_groups(&picker, &groups, &constraints);
+                Ok(collector.found)
             };
 
-            // Groups are merged in order, so the limit applies to the merged
-            // set after duplicates across groups are dropped.
-            let mut seen = std::collections::HashSet::new();
-            let chunks = results
-                .iter()
-                .flat_map(|result| result.matches.iter().map(move |m| (result, m)))
-                .filter_map(|(result, m)| {
-                    let file = result.files.get(m.file_index)?;
-                    let source = file.relative_path(&picker);
-                    // Belt and braces: constraints already excluded these, but a
-                    // future fff-search change must not silently re-admit them.
-                    if is_lockfile_path(&source) {
-                        return None;
-                    }
-                    let (content, line_start, line_end) = widen_with_context(m);
-                    Some(RetrievedChunk {
-                        content,
-                        source: source.clone(),
-                        line_start: Some(line_start),
-                        line_end: Some(line_end),
-                        relevance_score: 1.0,
-                        haystack: chunk_haystack(haystack, &source),
-                    })
-                })
-                // Keep one actual line even if several aliases match it. This
-                // set is local to a root, so equal filenames across roots survive.
-                .filter(|chunk| {
-                    seen.insert((
-                        chunk.source.clone(),
-                        chunk.line_start,
-                        chunk.line_end,
-                        chunk.content.clone(),
-                    ))
-                })
-                .take(limit)
-                .collect();
-
-            Ok((chunks, skipped_by_size(&picker, haystack)))
+            // The files are in path order, so the first `limit` chunks are the
+            // ones to keep. The search goes on until it has seen one matching
+            // line more than it may keep, or there are no more files: only then
+            // is it known whether lines were left out.
+            let mut found = RootMatches {
+                skipped_files,
+                ..RootMatches::default()
+            };
+            let mut steps: Vec<&[ListedFile]> = files.chunks(FILES_PER_STEP).collect();
+            let mut steps_at_once = 1;
+            while !steps.is_empty() {
+                if found.leaves_lines_out() {
+                    found.is_lower_bound = true;
+                    break;
+                }
+                let rest = steps.split_off(steps_at_once.min(steps.len()));
+                let results: Vec<_> = std::thread::scope(|scope| {
+                    let searches: Vec<_> = steps
+                        .iter()
+                        .map(|step| scope.spawn(|| search_step(step)))
+                        .collect();
+                    searches.into_iter().map(|search| search.join()).collect()
+                });
+                for result in results {
+                    let later = result.map_err(|_| "A search thread panicked".to_string())??;
+                    found.append(later, limit);
+                }
+                steps = rest;
+                steps_at_once = (steps_at_once * 2).min(MAX_STEPS_AT_ONCE);
+            }
+            found.searched = Some(SearchedRoot {
+                root,
+                haystack,
+                files,
+            });
+            Ok(found)
         }
 
         #[cfg(not(feature = "code-search"))]
@@ -1091,7 +1321,7 @@ impl HybridSearcher {
                      Rebuild with `--features code-search` (the default) to enable grep."
                 );
             });
-            Ok((vec![], vec![]))
+            Ok(RootMatches::default())
         }
     }
 
@@ -1105,29 +1335,36 @@ impl HybridSearcher {
     }
 }
 
-/// Build a chunk's text and 1-based inclusive line range from a match plus the
-/// context lines fff-search captured around it (ripgrep `-C` semantics).
-///
-/// The searcher clamps context at the file edges, so `before` never exceeds the
-/// match's own line and `line - before` cannot underflow.
-#[cfg(feature = "code-search")]
-fn widen_with_context(m: &fff_search::GrepMatch) -> (String, usize, usize) {
-    let line = m.line_number as usize;
-    let before = m.context_before.len();
-    let mut lines: Vec<&str> = Vec::with_capacity(before + 1 + m.context_after.len());
-    lines.extend(m.context_before.iter().map(String::as_str));
-    lines.push(m.line_content.as_str());
-    lines.extend(m.context_after.iter().map(String::as_str));
-    (
-        lines.join("\n"),
-        line.saturating_sub(before).max(1),
-        line + m.context_after.len(),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn record_ties_preserve_stronger_scores_and_query_scope() {
+        for term in ["", "2026", "notes", "X9 revision 7", "X9*"] {
+            assert_eq!(record_identifier(term), None);
+        }
+        assert_eq!(record_identifier("Б5").as_deref(), Some("б5"));
+        assert_eq!(record_revision("Б5, revision 4.", "б5"), Some((4, false)));
+        assert_eq!(record_revision("X9\nrevision 2", "x9"), None);
+        assert_eq!(record_revision("X9,rev. 2", "x9"), Some((2, false)));
+        assert_eq!(record_revision("Y-X9 revision 7", "x9"), None);
+        assert_eq!(record_revision("X9 rev +8", "x9"), None);
+        assert_eq!(
+            record_revision("An amendment. See X9 rev 2", "x9"),
+            Some((2, false))
+        );
+        let mut chunks = ["X9 revision 1", "X9 revision 4", "X9 revision 8"].map(|body| {
+            RetrievedChunk::from(Document {
+                body: body.into(),
+                ..Default::default()
+            })
+        });
+        chunks[0].relevance_score = 2.0;
+        break_record_ties(&mut chunks, "x9", |chunk| chunk);
+        assert_eq!(chunks[0].content, "X9 revision 1");
+        assert_eq!(chunks[1].content, "X9 revision 8");
+    }
 
     #[tokio::test]
     async fn test_hybrid_results_empty() {
@@ -1211,6 +1448,54 @@ mod tests {
             !results.code_results.is_empty(),
             "default build must return file-content matches over {:?}, got none",
             tmp.path()
+        );
+    }
+
+    /// A library caller gets the order by revision too (#685).
+    #[cfg(feature = "code-search")]
+    #[tokio::test]
+    async fn library_search_keeps_the_order_by_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        for (file, revision) in [("a.md", 1), ("z.md", 4), ("b.rs", 3), ("y.rs", 5)] {
+            std::fs::write(
+                dir.path().join(file),
+                format!("// ZX9 revision {revision}\n"),
+            )
+            .unwrap();
+        }
+        let searcher = HybridSearcher::new(
+            "test-role".to_string(),
+            terraphim_types::Thesaurus::new("t".to_string()),
+        )
+        .unwrap()
+        .with_search_path(dir.path().to_path_buf());
+        let sources = |chunks: Vec<RetrievedChunk>| -> Vec<String> {
+            chunks.into_iter().map(|chunk| chunk.source).collect()
+        };
+        for (haystack, expected) in [
+            (Haystack::Docs, vec!["z.md", "a.md"]),
+            (Haystack::Code, vec!["y.rs", "b.rs"]),
+        ] {
+            let options = GrepOptions {
+                haystack,
+                ..Default::default()
+            };
+            let results = searcher.search("ZX9", &options).await.unwrap();
+            assert_eq!(sources(results.to_chunks()), expected);
+            assert_eq!(sources(results.to_chunks_for("ZX9")), expected);
+        }
+        let options = GrepOptions {
+            haystack: Haystack::All,
+            ..Default::default()
+        };
+        let results = searcher.search("ZX9", &options).await.unwrap();
+        assert_eq!(
+            sources(results.to_chunks()),
+            ["y.rs", "b.rs", "z.md", "a.md"]
+        );
+        assert_eq!(
+            sources(results.to_chunks_for("ZX9")),
+            ["y.rs", "z.md", "b.rs", "a.md"]
         );
     }
 

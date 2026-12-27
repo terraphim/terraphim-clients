@@ -2,7 +2,7 @@
 name = "terraphim_sessions"
 # Pinned ahead of the workspace: #411 requires the 1.23.0 release
 # on the terraphim registry, which is what terraphim_agent depends on.
-version = "3.1.2"
+version = "3.1.3"
 edition.workspace = true
 description = "Session management for AI coding assistant history - search across Claude Code, Cursor, Aider sessions"
 license = "Apache-2.0"
@@ -37,8 +37,26 @@ codex-connector = []
 # Enable Cursor IDE session connector (reads SQLite state.vscdb)
 cursor-connector = ["dep:rusqlite"]
 
+# Minimax session connector
+minimax-connector = ["dep:rusqlite"]
+
+# Devin session connector
+devin-connector = ["dep:rusqlite"]
+
+# Grok session connector
+grok-connector = []
+
+# Nimbalyst session connector
+nimbalyst-connector = ["dep:rusqlite"]
+
+# Kilo session connector
+kilo-connector = ["dep:rusqlite"]
+
+# Antigravity session connector
+antigravity-connector = ["dep:rusqlite"]
+
 # Enable all extra connectors
-extra-connectors = ["aider-connector", "cline-connector", "opencode-connector", "codex-connector", "cursor-connector"]
+extra-connectors = ["aider-connector", "cline-connector", "opencode-connector", "codex-connector", "cursor-connector", "minimax-connector", "devin-connector", "grok-connector", "nimbalyst-connector", "kilo-connector", "antigravity-connector"]
 
 # Enable terraphim knowledge graph enrichment
 enrichment = ["terraphim_automata", "terraphim_rolegraph", "terraphim_types"]
@@ -82,7 +100,7 @@ regex = "1.10"
 # version as terraphim_agent and terraphim_update, so no new crate.
 sha2 = "0.10"
 
-# Feature-gated: SQLite access for Cursor connector
+# Feature-gated: SQLite access for the database-backed connectors
 rusqlite = { version = "0.41", features = ["bundled"], optional = true }
 
 # Feature-gated: Terraphim Session Analyzer

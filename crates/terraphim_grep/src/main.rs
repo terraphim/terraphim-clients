@@ -1,13 +1,15 @@
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, ValueEnum};
 use terraphim_automata::AutomataPath;
 #[cfg(feature = "llm")]
 use terraphim_grep::openrouter_client;
 use terraphim_grep::{
-    GrepOptions, GrepResult, Haystack, HybridSearcher, SufficiencyJudge, TerraphimGrep,
+    GrepOptions, GrepResult, Haystack, HybridSearcher, MatchedBy, SearchTruncation,
+    SufficiencyJudge, TerraphimGrep,
 };
 use terraphim_types::{NormalizedTerm, NormalizedTermValue, Thesaurus};
 use terraphim_update::{TerraphimUpdater, UpdaterConfig};
@@ -17,15 +19,21 @@ use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 #[command(name = "terraphim-grep")]
 #[command(
     version,
-    about = "Intelligent hybrid grep with RLM fallback and KG curation"
+    about = "Intelligent hybrid grep with RLM fallback and KG curation",
+    after_help = "\
+The words update, check-update and help are commands only when given alone; with other arguments they are queries.
+To search for one on its own, use `terraphim-grep -- update`.
+To update, prefer --self-update or --check-update, which take no query and no search flag."
 )]
 struct Args {
     #[arg(help = "Search query")]
     query: Option<String>,
 
-    /// Self-update commands (R2 manifest backend; GitHub fallback).
-    #[command(subcommand)]
-    command: Option<Command>,
+    #[arg(long, exclusive = true, help = "Update to the latest version")]
+    self_update: bool,
+
+    #[arg(long, exclusive = true, help = "Check for updates without installing")]
+    check_update: bool,
 
     #[arg(
         short = 'C',
@@ -57,6 +65,15 @@ struct Args {
 
     #[arg(long, help = "Include LLM-generated answer")]
     answer: bool,
+
+    #[arg(
+        long,
+        help = "Match the query only as one phrase",
+        long_help = "Match the query only as one phrase. Without this flag, a query of three or \
+                     more words that matches nothing as a phrase is read as a question, and the \
+                     passages that rank best for its words are returned"
+    )]
+    exact: bool,
 
     /// Hard-disable LLM synthesis for this run (see terraphim/terraphim-clients#81).
     ///
@@ -116,14 +133,48 @@ struct Args {
     kg_path: Option<PathBuf>,
 }
 
-/// Self-update subcommands. Backed by the shared `terraphim_update` crate
+/// Self-update commands. Backed by the shared `terraphim_update` crate
 /// (same R2 manifest backend + GitHub fallback as `terraphim-agent`).
-#[derive(Subcommand, Debug)]
+#[derive(Debug)]
 enum Command {
-    /// Check for updates without installing
     CheckUpdate,
-    /// Update to latest version if available
     Update,
+}
+
+/// What an argument list asks for.
+#[derive(Debug)]
+enum Action {
+    Search(Box<Args>),
+    Update(Command),
+}
+
+/// Decide between searching and updating (terraphim-clients#677).
+///
+/// `update`, `check-update` and `help` are commands only when one of them is the
+/// sole argument, because scripts use those bare forms. Beside any other
+/// argument each is an ordinary query. `argv` starts with the program name.
+fn decide(argv: impl IntoIterator<Item = OsString>) -> Result<Action, clap::Error> {
+    let mut argv: Vec<OsString> = argv.into_iter().collect();
+    if let [_, word] = argv.as_mut_slice() {
+        let flag = match word.to_str() {
+            Some("update") => Some("--self-update"),
+            Some("check-update") => Some("--check-update"),
+            Some("help") => Some("--help"),
+            _ => None,
+        };
+        if let Some(flag) = flag {
+            *word = flag.into();
+        }
+    }
+
+    let args = Args::try_parse_from(argv)?;
+    Ok(if args.self_update {
+        Action::Update(Command::Update)
+    } else if args.check_update {
+        Action::Update(Command::CheckUpdate)
+    } else {
+        Action::Search(Box::new(args))
+    })
 }
 
 #[derive(Debug, Clone, ValueEnum)]
@@ -860,12 +911,12 @@ async fn main() -> std::process::ExitCode {
 async fn run() -> Result<()> {
     init_tracing();
 
-    let mut args = Args::parse();
-
-    // Self-update subcommands short-circuit before any search setup.
-    if let Some(command) = args.command.take() {
-        return handle_update_command(command).await;
-    }
+    // Self-update commands short-circuit before any search setup. Usage errors
+    // and `--help` exit here with clap's own codes.
+    let args = match decide(std::env::args_os()).unwrap_or_else(|error| error.exit()) {
+        Action::Update(command) => return handle_update_command(command).await,
+        Action::Search(args) => args,
+    };
 
     let query = args
         .query
@@ -1007,18 +1058,38 @@ async fn run() -> Result<()> {
     };
 
     // Perform search
-    let result = terraphim_grep
-        .search(query, options)
-        .await
-        .context("Search failed")?;
+    let (result, truncation, matched_by) = if args.exact {
+        terraphim_grep
+            .search_with_truncation(query, options)
+            .await
+            .map(|(result, truncation)| (result, truncation, MatchedBy::Phrase))
+    } else {
+        terraphim_grep
+            .search_phrase_or_question(query, options)
+            .await
+            .map(|found| (found.result, found.truncation, found.matched_by))
+    }
+    .context("Search failed")?;
 
     // Output results
     if args.json {
+        let output = JsonOutput {
+            result: &result,
+            matched_by,
+            truncated: truncation.truncated,
+            matches_found: truncation.matches_found,
+            matches_found_is_lower_bound: truncation.matches_found_is_lower_bound,
+        };
         let json =
-            serde_json::to_string_pretty(&result).context("Failed to serialize result to JSON")?;
+            serde_json::to_string_pretty(&output).context("Failed to serialize result to JSON")?;
         println!("{}", json);
     } else {
         print_results(&result);
+        if matched_by == MatchedBy::Question {
+            eprintln!("{}", question_notice(truncation));
+        } else if truncation.truncated {
+            eprintln!("{}", cut_notice(truncation));
+        }
     }
 
     // ripgrep exit semantics (#450, pending the stable taxonomy in #181):
@@ -1030,6 +1101,40 @@ async fn run() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// The `--json` document: the result, then how it was found and whether it is
+/// complete. `matches_found` counts lines for a phrase, passages for a question.
+#[derive(serde::Serialize)]
+struct JsonOutput<'a> {
+    #[serde(flatten)]
+    result: &'a GrepResult,
+    matched_by: MatchedBy,
+    truncated: bool,
+    matches_found: usize,
+    matches_found_is_lower_bound: bool,
+}
+
+/// Tells the reader of the text output that matching lines are missing from it.
+fn cut_notice(truncation: SearchTruncation) -> String {
+    let at_least = if truncation.matches_found_is_lower_bound {
+        "at least "
+    } else {
+        ""
+    };
+    format!(
+        "{} of {at_least}{} matching lines shown. Use -n to see more.",
+        truncation.matches_returned, truncation.matches_found
+    )
+}
+
+/// Tells the reader of the text output that the query was read as a question.
+fn question_notice(truncation: SearchTruncation) -> String {
+    format!(
+        "No exact match. Showing {} of {} passages ranked for the words of the question. \
+         Use --exact to turn this off.",
+        truncation.matches_returned, truncation.matches_found
+    )
 }
 
 fn print_results(result: &GrepResult) {
@@ -1106,6 +1211,9 @@ fn print_results(result: &GrepResult) {
         }
     }
 }
+
+#[cfg(test)]
+mod command_line_tests;
 
 #[cfg(test)]
 mod managed_mode_tests {

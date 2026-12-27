@@ -3,7 +3,7 @@
 //! A lightweight parser for Claude Code JSONL session files
 //! that works without the full terraphim-session-analyzer dependency.
 
-use super::{ConnectorStatus, ImportOptions, SessionConnector};
+use super::{ConnectorStatus, ImportOptions, ImportRecord, SessionConnector};
 use crate::model::{ContentBlock, Message, MessageRole, Session, SessionMetadata};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -33,7 +33,7 @@ impl SessionConnector for NativeClaudeConnector {
         if let Some(path) = self.default_path() {
             if path.exists() {
                 let count = walkdir::WalkDir::new(&path)
-                    .max_depth(3)
+                    .follow_links(false)
                     .into_iter()
                     .filter_map(|e| e.ok())
                     .filter(|e| e.path().extension().is_some_and(|ext| ext == "jsonl"))
@@ -55,6 +55,15 @@ impl SessionConnector for NativeClaudeConnector {
     }
 
     async fn import(&self, options: &ImportOptions) -> Result<Vec<Session>> {
+        self.import_recording(options, &mut ImportRecord::default())
+            .await
+    }
+
+    async fn import_recording(
+        &self,
+        options: &ImportOptions,
+        record: &mut ImportRecord,
+    ) -> Result<Vec<Session>> {
         let base_path = options
             .path
             .clone()
@@ -65,18 +74,35 @@ impl SessionConnector for NativeClaudeConnector {
 
         let mut sessions = Vec::new();
 
-        // Find all JSONL files
-        let jsonl_files: Vec<PathBuf> = walkdir::WalkDir::new(&base_path)
-            .max_depth(3)
+        // Find all JSONL files; a directory that cannot be walked is a
+        // skipped source like any unreadable file.
+        let mut jsonl_files: Vec<PathBuf> = Vec::new();
+        let mut walk_errors = 0_usize;
+        for entry in walkdir::WalkDir::new(&base_path)
+            .follow_links(false)
             .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().extension().is_some_and(|ext| ext == "jsonl"))
-            .map(|e| e.path().to_path_buf())
-            .collect();
+        {
+            match entry {
+                Ok(entry) => {
+                    if entry.path().extension().is_some_and(|ext| ext == "jsonl") {
+                        jsonl_files.push(entry.into_path());
+                    }
+                }
+                Err(error) => {
+                    walk_errors += 1;
+                    if let Some(path) = error.path() {
+                        record.report_skipped_source(path.to_path_buf());
+                    }
+                    tracing::debug!("Failed to walk {}: {}", base_path.display(), error);
+                }
+            }
+        }
+        jsonl_files.sort();
 
         tracing::info!("Found {} JSONL files", jsonl_files.len());
 
         let total = jsonl_files.len();
+        let mut parse_failures = 0_usize;
         for (idx, file_path) in jsonl_files.into_iter().enumerate() {
             // Log progress every 50 sessions or at the end
             if idx > 0 && (idx % 50 == 0 || idx == total - 1) {
@@ -101,7 +127,9 @@ impl SessionConnector for NativeClaudeConnector {
                     }
                 }
                 Err(e) => {
-                    tracing::warn!("Failed to parse {}: {}", file_path.display(), e);
+                    parse_failures += 1;
+                    record.report_skipped_source(file_path.clone());
+                    tracing::debug!("Failed to parse {}: {}", file_path.display(), e);
                 }
             }
 
@@ -119,6 +147,12 @@ impl SessionConnector for NativeClaudeConnector {
             sessions.len(),
             total
         );
+        if parse_failures > 0 {
+            tracing::warn!("Skipped {parse_failures} unreadable Claude session file(s)");
+        }
+        if walk_errors > 0 {
+            tracing::warn!("Skipped {walk_errors} unreadable Claude session path(s)");
+        }
         crate::redaction::redact_sessions(&mut sessions);
         Ok(sessions)
     }
@@ -573,15 +607,25 @@ fn parse_session_text(
     }
 
     let connector = NativeClaudeConnector;
-    let session_id = entries
-        .first()
-        .and_then(|e| e.session_id.clone())
-        .unwrap_or_else(|| {
-            path.file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("unknown")
-                .to_string()
-        });
+    let file_id = || {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unknown")
+            .to_string()
+    };
+    let is_subagent = path.ancestors().skip(1).any(|directory| {
+        directory
+            .file_name()
+            .is_some_and(|name| name == "subagents")
+    });
+    let session_id = if is_subagent {
+        file_id()
+    } else {
+        entries
+            .first()
+            .and_then(|e| e.session_id.clone())
+            .unwrap_or_else(file_id)
+    };
     let project_path = entries.first().and_then(|e| e.cwd.clone());
     let messages: Vec<Message> = entries
         .iter()
@@ -805,6 +849,64 @@ mod tests {
             .with_limit(2);
         let sessions = connector.import(&options).await.unwrap();
         assert_eq!(sessions.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn import_finds_depth_four_subagent_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir
+            .path()
+            .join("project")
+            .join("session")
+            .join("subagents")
+            .join("agent-child.jsonl");
+        tokio::fs::create_dir_all(nested.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(
+            &nested,
+            r#"{"sessionId":"parent","timestamp":"2024-01-15T10:00:00Z","message":{"role":"user","content":"nested"}}"#,
+        )
+        .await
+        .unwrap();
+
+        let sessions = NativeClaudeConnector
+            .import(&ImportOptions::default().with_path(dir.path().to_path_buf()))
+            .await
+            .unwrap();
+
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].external_id, "agent-child");
+    }
+
+    #[tokio::test]
+    async fn import_uses_filename_for_subagents_nested_below_subagents_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir
+            .path()
+            .join("project")
+            .join("session")
+            .join("subagents")
+            .join("group")
+            .join("name")
+            .join("agent-nested.jsonl");
+        tokio::fs::create_dir_all(nested.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(
+            &nested,
+            r#"{"sessionId":"parent","timestamp":"2024-01-15T10:00:00Z","message":{"role":"user","content":"nested"}}"#,
+        )
+        .await
+        .unwrap();
+
+        let sessions = NativeClaudeConnector
+            .import(&ImportOptions::default().with_path(dir.path().to_path_buf()))
+            .await
+            .unwrap();
+
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].external_id, "agent-nested");
     }
 
     #[tokio::test]

@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
-use super::{ConnectorStatus, ImportOptions, SessionConnector};
+use super::{ConnectorStatus, ImportOptions, ImportRecord, SessionConnector};
 use crate::model::{Message, MessageRole, Session, SessionMetadata};
 
 #[derive(Debug)]
@@ -303,6 +303,15 @@ impl SessionConnector for ClineConnector {
     }
 
     async fn import(&self, options: &ImportOptions) -> Result<Vec<Session>> {
+        self.import_recording(options, &mut ImportRecord::default())
+            .await
+    }
+
+    async fn import_recording(
+        &self,
+        options: &ImportOptions,
+        record: &mut ImportRecord,
+    ) -> Result<Vec<Session>> {
         let base_path = options
             .path
             .clone()
@@ -320,6 +329,7 @@ impl SessionConnector for ClineConnector {
             serde_json::from_str(&content).context("Failed to parse taskHistory.json")?;
 
         let mut sessions = Vec::new();
+        let mut parse_failures = 0_usize;
 
         for item in history {
             let task_dir = self.task_dir(&base_path, &item.id);
@@ -331,14 +341,28 @@ impl SessionConnector for ClineConnector {
             }
 
             let mut messages = if api_path.exists() {
-                self.parse_api_messages(&api_path).unwrap_or_default()
+                match self.parse_api_messages(&api_path) {
+                    Ok(messages) => messages,
+                    Err(error) => {
+                        parse_failures += 1;
+                        record.report_skipped_source(api_path.clone());
+                        tracing::debug!("Failed to parse {}: {error}", api_path.display());
+                        Vec::new()
+                    }
+                }
             } else {
                 Vec::new()
             };
 
             if ui_path.exists() {
-                let ui_messages = self.parse_ui_messages(&ui_path).unwrap_or_default();
-                messages.extend(ui_messages);
+                match self.parse_ui_messages(&ui_path) {
+                    Ok(ui_messages) => messages.extend(ui_messages),
+                    Err(error) => {
+                        parse_failures += 1;
+                        record.report_skipped_source(ui_path.clone());
+                        tracing::debug!("Failed to parse {}: {error}", ui_path.display());
+                    }
+                }
             }
 
             messages.sort_by_key(|m| m.idx);
@@ -386,6 +410,10 @@ impl SessionConnector for ClineConnector {
                 messages,
                 metadata,
             });
+        }
+
+        if parse_failures > 0 {
+            tracing::warn!("Skipped {parse_failures} unreadable Cline conversation file(s)");
         }
 
         crate::redaction::redact_sessions(&mut sessions);
@@ -496,5 +524,38 @@ mod tests {
         let options = ImportOptions::default().with_path(dir.path().to_path_buf());
         let sessions = connector.import(&options).await.unwrap();
         assert!(sessions.is_empty());
+    }
+
+    // A corrupt conversation file is reported as a skipped source instead of
+    // being silently swallowed, so the caller can mark the import incomplete.
+    #[tokio::test]
+    async fn test_import_reports_unparseable_conversation_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            state.join("taskHistory.json"),
+            r#"[{"id":"t1","ulid":"ulid1","ts":1750000000000,"task":"add login","cwd":"/proj"}]"#,
+        )
+        .unwrap();
+        let tasks = dir.path().join("tasks").join("t1");
+        std::fs::create_dir_all(&tasks).unwrap();
+        let broken = tasks.join("api_conversation_history.json");
+        std::fs::write(&broken, "not json at all").unwrap();
+
+        let connector = ClineConnector::new();
+        let options = ImportOptions::default().with_path(dir.path().to_path_buf());
+        let mut record = ImportRecord::default();
+        let sessions = connector
+            .import_recording(&options, &mut record)
+            .await
+            .unwrap();
+
+        assert_eq!(sessions.len(), 1, "the task still yields a session");
+        assert_eq!(
+            record.skipped_sources(),
+            vec![broken],
+            "the unreadable conversation file must be reported"
+        );
     }
 }

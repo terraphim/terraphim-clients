@@ -13,7 +13,6 @@ use terraphim_types::{Document, DocumentType};
 
 const MAX_BODY_LENGTH: usize = 50_000;
 const MAX_SEARCH_RESULTS: usize = 50;
-const MIN_SCORE_FRACTION: f64 = 0.1;
 
 /// Score multiplier applied to sessions with KG concept matches.
 #[cfg(feature = "enrichment")]
@@ -89,6 +88,16 @@ fn build_body(session: &Session) -> String {
     }
 }
 
+fn sort_scored_sessions(scored: &mut [Scored<Session>]) {
+    scored.sort_by(|a, b| {
+        b.score()
+            .partial_cmp(&a.score())
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.value().started_at.cmp(&a.value().started_at))
+            .then_with(|| a.value().id.cmp(&b.value().id))
+    });
+}
+
 /// Perform BM25-ranked search over sessions.
 ///
 /// Returns sessions ranked by relevance to the query, with BM25 scoring
@@ -98,14 +107,36 @@ pub fn search_sessions(sessions: &[Session], query: &str) -> Vec<Scored<Session>
         return Vec::new();
     }
 
-    let documents: Vec<Document> = sessions.iter().map(session_to_document).collect();
+    let mut candidates: Vec<&Session> = sessions
+        .iter()
+        .filter(|session| crate::service::session_matches_query(session, query))
+        .collect();
+    let mut fallback_match_counts = None;
+    if candidates.is_empty() {
+        let counts = crate::service::fallback_session_match_counts(sessions, query);
+        if counts.is_empty() {
+            return Vec::new();
+        }
+        candidates = sessions
+            .iter()
+            .filter(|session| counts.contains_key(session.id.as_str()))
+            .collect();
+        fallback_match_counts = Some(counts);
+    }
+
+    let all_documents: Vec<Document> = sessions.iter().map(session_to_document).collect();
+    let documents: Vec<Document> = candidates
+        .iter()
+        .map(|session| session_to_document(session))
+        .collect();
 
     let mut bm25 = OkapiBM25Scorer::new();
-    bm25.initialize(&documents);
+    bm25.initialize(&all_documents);
 
-    let mut q = Query::new(query);
+    let normalised_query = query.to_lowercase();
+    let mut q = Query::new(&normalised_query);
     q.name_scorer = QueryScorer::BM25;
-    q.size = MAX_SEARCH_RESULTS;
+    q.size = candidates.len();
 
     let mut scorer = Scorer::new()
         .with_scorer(Box::new(bm25))
@@ -119,8 +150,10 @@ pub fn search_sessions(sessions: &[Session], query: &str) -> Vec<Scored<Session>
         }
     };
 
-    let session_map: std::collections::HashMap<&str, &Session> =
-        sessions.iter().map(|s| (s.id.as_str(), s)).collect();
+    let session_map: std::collections::HashMap<&str, &Session> = candidates
+        .iter()
+        .map(|session| (session.id.as_str(), *session))
+        .collect();
 
     let mut scored: Vec<Scored<Session>> = results
         .as_slice()
@@ -133,19 +166,33 @@ pub fn search_sessions(sessions: &[Session], query: &str) -> Vec<Scored<Session>
         })
         .collect();
 
-    scored.sort_by(|a, b| {
-        b.score()
-            .partial_cmp(&a.score())
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    if let Some(top_score) = scored.first().map(|s| s.score())
-        && top_score > 0.0
-    {
-        let threshold = top_score * MIN_SCORE_FRACTION;
-        scored.retain(|s| s.score() >= threshold);
+    let returned_ids: std::collections::HashSet<String> = scored
+        .iter()
+        .map(|session| session.value().id.clone())
+        .collect();
+    for session in candidates {
+        if !returned_ids.contains(session.id.as_str()) {
+            scored.push(Scored::new(session.clone()).with_score(0.0));
+        }
     }
 
+    if let Some(match_counts) = fallback_match_counts {
+        scored.sort_by(|a, b| {
+            match_counts
+                .get(b.value().id.as_str())
+                .cmp(&match_counts.get(a.value().id.as_str()))
+                .then_with(|| {
+                    b.score()
+                        .partial_cmp(&a.score())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| b.value().started_at.cmp(&a.value().started_at))
+                .then_with(|| a.value().id.cmp(&b.value().id))
+        });
+    } else {
+        sort_scored_sessions(&mut scored);
+    }
+    scored.truncate(MAX_SEARCH_RESULTS);
     scored
 }
 
@@ -167,6 +214,14 @@ pub fn search_sessions_hybrid(
     }
 
     let mut scored = search_sessions(sessions, query);
+    let fallback_match_counts = if sessions
+        .iter()
+        .any(|session| crate::service::session_matches_query(session, query))
+    {
+        std::collections::HashMap::new()
+    } else {
+        crate::service::fallback_session_match_counts(sessions, query)
+    };
 
     let Some(thesaurus) = thesaurus else {
         return scored;
@@ -186,9 +241,24 @@ pub fn search_sessions_hybrid(
         return scored;
     }
 
+    let existing_ids: std::collections::HashSet<String> = scored
+        .iter()
+        .map(|scored_session| scored_session.value().id.clone())
+        .collect();
+    scored.extend(
+        sessions
+            .iter()
+            .filter(|session| !existing_ids.contains(&session.id))
+            .filter(|session| compute_kg_boost(session, &kg_term_set) > 0)
+            .cloned()
+            .map(|session| Scored::new(session).with_score(0.0)),
+    );
+
+    let mut kg_boosts = std::collections::HashMap::new();
     for scored_session in &mut scored {
         let session = scored_session.value();
         let boost = compute_kg_boost(session, &kg_term_set);
+        kg_boosts.insert(session.id.clone(), boost);
         if boost > 0 {
             let new_score = scored_session.score() + (boost as f64 * KG_BOOST_MULTIPLIER);
             scored_session.set_score(new_score);
@@ -196,10 +266,23 @@ pub fn search_sessions_hybrid(
     }
 
     scored.sort_by(|a, b| {
-        b.score()
-            .partial_cmp(&a.score())
-            .unwrap_or(std::cmp::Ordering::Equal)
+        kg_boosts
+            .get(&b.value().id)
+            .cmp(&kg_boosts.get(&a.value().id))
+            .then_with(|| {
+                fallback_match_counts
+                    .get(&b.value().id)
+                    .cmp(&fallback_match_counts.get(&a.value().id))
+            })
+            .then_with(|| {
+                b.score()
+                    .partial_cmp(&a.score())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| b.value().started_at.cmp(&a.value().started_at))
+            .then_with(|| a.value().id.cmp(&b.value().id))
     });
+    scored.truncate(MAX_SEARCH_RESULTS);
 
     scored
 }
@@ -366,6 +449,255 @@ mod tests {
         for window in results.windows(2) {
             assert!(window[0].score() >= window[1].score());
         }
+    }
+
+    #[test]
+    fn zero_match_query_returns_no_results() {
+        let sessions = (0..60)
+            .map(|index| {
+                make_session(
+                    &format!("s{index:02}"),
+                    "ordinary session",
+                    vec![("user", MessageRole::User, "common content")],
+                )
+            })
+            .collect::<Vec<_>>();
+
+        assert!(search_sessions(&sessions, "zzqxwv").is_empty());
+    }
+
+    #[test]
+    fn rare_query_returns_only_literal_matches() {
+        let sessions = vec![
+            make_session(
+                "match",
+                "Smithery investigation",
+                vec![("user", MessageRole::User, "the relevant session")],
+            ),
+            make_session(
+                "unrelated",
+                "Ordinary work",
+                vec![("user", MessageRole::User, "nothing relevant")],
+            ),
+        ];
+
+        let results = search_sessions(&sessions, "smithery");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].value().id, "match");
+    }
+
+    #[test]
+    fn sentence_query_falls_back_to_significant_partial_matches() {
+        let sessions = vec![
+            make_session(
+                "tokio",
+                "Runtime failure",
+                vec![(
+                    "assistant",
+                    MessageRole::Assistant,
+                    "the tokio runtime panics when blocking in async code",
+                )],
+            ),
+            make_session(
+                "unrelated",
+                "Ordinary work",
+                vec![("user", MessageRole::User, "nothing relevant")],
+            ),
+        ];
+
+        let results = search_sessions(&sessions, "how do I fix the tokio runtime panic");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].value().id, "tokio");
+    }
+
+    #[test]
+    fn fallback_rejects_identity_substrings_and_common_sentence_words() {
+        let sessions = (0..80)
+            .map(|index| {
+                let mut session = make_session(
+                    &format!("add{index:03}"),
+                    "Ordinary weather discussion",
+                    vec![(
+                        "user",
+                        MessageRole::User,
+                        "are you sure? we have a prefix because of the weather, not from here",
+                    )],
+                );
+                session.source = "claude-code-native".to_string();
+                session.external_id = format!("external-add{index:03}");
+                session.metadata.project_path = Some("/work/kubernetes-review".to_string());
+                session.metadata.model = Some("claude-code".to_string());
+                session
+            })
+            .collect::<Vec<_>>();
+
+        for query in [
+            "kubernetes ingress code review",
+            "fix zebra migration",
+            "use zebra migration",
+            "add zebra migration",
+            "claude zebra migration",
+            "where are you",
+            "zebra migration was not working",
+        ] {
+            assert!(
+                search_sessions(&sessions, query).is_empty(),
+                "query unexpectedly matched: {query}"
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_matches_word_starts_and_requires_half_the_significant_terms() {
+        let mut tagged = make_session(
+            "tagged",
+            "Runtime panics investigated",
+            vec![("user", MessageRole::User, "prefixes because usage changed")],
+        );
+        tagged.metadata.tags = vec!["migration-guide".to_string()];
+        let sessions = vec![tagged];
+
+        let genuine = search_sessions(&sessions, "please investigate runtime panic migration");
+        assert_eq!(genuine.len(), 1);
+        assert_eq!(genuine[0].value().id, "tagged");
+
+        assert_eq!(
+            search_sessions(&sessions, "runtime panic zebra quokka").len(),
+            1
+        );
+        assert!(search_sessions(&sessions, "fix use zebra migration").is_empty());
+    }
+
+    #[test]
+    fn fallback_ranks_distinct_significant_matches_first() {
+        let sessions = vec![
+            make_session(
+                "three",
+                "Tokio panic fix",
+                vec![("assistant", MessageRole::Assistant, "runtime guidance")],
+            ),
+            make_session(
+                "two",
+                "Tokio panic",
+                vec![("assistant", MessageRole::Assistant, "ordinary guidance")],
+            ),
+        ];
+
+        let results = search_sessions(&sessions, "how do I fix the tokio runtime panic");
+        assert_eq!(results[0].value().id, "three");
+        assert_eq!(results[1].value().id, "two");
+    }
+
+    #[test]
+    fn fallback_rejects_stop_word_only_and_absent_single_term_queries() {
+        let sessions = vec![make_session(
+            "s1",
+            "The ordinary session",
+            vec![("user", MessageRole::User, "how do I do this")],
+        )];
+
+        assert!(search_sessions(&sessions, "how can it be").is_empty());
+        assert!(search_sessions(&sessions, "zzqxwv").is_empty());
+        assert!(search_sessions(&sessions, "smithery").is_empty());
+    }
+
+    #[test]
+    fn more_than_fifty_tied_matches_have_stable_final_order() {
+        let forward: Vec<Session> = (0..60)
+            .map(|index| {
+                make_session(
+                    &format!("session-{index:02}"),
+                    "identical match",
+                    vec![("user", MessageRole::User, "identical match")],
+                )
+            })
+            .collect();
+        let mut reversed = forward.clone();
+        reversed.reverse();
+        let expected: Vec<String> = (0..50).map(|index| format!("session-{index:02}")).collect();
+
+        for sessions in [&forward, &reversed] {
+            for _ in 0..5 {
+                let ids: Vec<String> = search_sessions(sessions, "identical match")
+                    .into_iter()
+                    .map(|result| result.value().id.clone())
+                    .collect();
+                assert_eq!(ids, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn bm25_document_frequency_uses_the_whole_corpus() {
+        let mut sessions = vec![
+            make_session(
+                "rare-rich",
+                "common rareword rareword rareword",
+                vec![("user", MessageRole::User, "rareword")],
+            ),
+            make_session(
+                "common-rich",
+                "common common common rareword",
+                vec![("user", MessageRole::User, "common common")],
+            ),
+        ];
+        sessions.extend((0..20).map(|index| {
+            make_session(
+                &format!("common-only-{index:02}"),
+                "common",
+                vec![("user", MessageRole::User, "common filler")],
+            )
+        }));
+
+        let results = search_sessions(&sessions, "common rareword");
+        assert_eq!(results[0].value().id, "rare-rich");
+    }
+
+    #[test]
+    fn ordering_is_deterministic_across_input_and_query_case() {
+        let forward = vec![
+            make_session(
+                "b-session",
+                "Karina",
+                vec![("user", MessageRole::User, "Karina")],
+            ),
+            make_session(
+                "a-session",
+                "Karina",
+                vec![("user", MessageRole::User, "Karina")],
+            ),
+        ];
+        let mut reversed = forward.clone();
+        reversed.reverse();
+
+        let lower: Vec<String> = search_sessions(&forward, "karina")
+            .into_iter()
+            .map(|result| result.value().id.clone())
+            .collect();
+        let upper: Vec<String> = search_sessions(&reversed, "KARINA")
+            .into_iter()
+            .map(|result| result.value().id.clone())
+            .collect();
+
+        assert_eq!(lower, vec!["a-session", "b-session"]);
+        assert_eq!(upper, lower);
+    }
+
+    #[test]
+    fn literal_match_beyond_bm25_body_limit_is_returned() {
+        let long_prefix = "x".repeat(MAX_BODY_LENGTH + 100);
+        let session = make_session(
+            "late-match",
+            "Long session",
+            vec![
+                ("user", MessageRole::User, long_prefix.as_str()),
+                ("assistant", MessageRole::Assistant, "Karina appears late"),
+            ],
+        );
+
+        let results = search_sessions(&[session], "karina");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].value().id, "late-match");
     }
 
     #[test]
@@ -590,5 +922,62 @@ mod hybrid_tests {
         let hybrid = search_sessions_hybrid(&sessions, "runtime", Some(thesaurus.clone()));
         // "runtime" is not a thesaurus term; results are pure BM25 but present.
         assert!(!hybrid.is_empty());
+    }
+
+    #[test]
+    fn hybrid_includes_kg_only_session_without_literal_match() {
+        let sessions = vec![
+            make_enriched_session(
+                "kg-only",
+                "event loop notes",
+                vec![("user", MessageRole::User, "worker scheduling")],
+                &[("tokio", 3)],
+            ),
+            make_session(
+                "literal",
+                "tokio setup",
+                vec![("user", MessageRole::User, "tokio configuration")],
+            ),
+        ];
+        let thesaurus = make_thesaurus(&[("tokio", 1)]);
+
+        let results = search_sessions_hybrid(&sessions, "tokio", Some(thesaurus));
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].value().id, "kg-only");
+        assert_eq!(results[1].value().id, "literal");
+    }
+
+    #[test]
+    fn hybrid_preserves_fallback_distinct_term_ranking() {
+        let mut sessions = (0..31)
+            .map(|index| {
+                make_session(
+                    &format!("rich-{index:02}"),
+                    "Tokio runtime panic",
+                    vec![("user", MessageRole::User, "runtime panic guidance")],
+                )
+            })
+            .collect::<Vec<_>>();
+        // Two terms is the minimum eligible fallback for this four-term query.
+        // A zebra-only session is deliberately excluded by the half-terms rule.
+        sessions.push(make_session(
+            "sparse",
+            "Panic zebra",
+            vec![("user", MessageRole::User, "zebra")],
+        ));
+        let query = "why tokio runtime panic zebra";
+        let thesaurus = make_thesaurus(&[("tokio", 1)]);
+
+        for results in [
+            search_sessions(&sessions, query),
+            search_sessions_hybrid(&sessions, query, Some(thesaurus)),
+        ] {
+            assert!(results[0].value().id.starts_with("rich-"));
+            let sparse_position = results
+                .iter()
+                .position(|result| result.value().id == "sparse")
+                .expect("half-term fallback remains eligible");
+            assert!(sparse_position > 0);
+        }
     }
 }

@@ -675,7 +675,7 @@ mod tests {
         // A real process, not a stand-in: `true` ignores its arguments and
         // exits 0, so the harness times five real spawns.
         let outcome = run_scenario(
-            Path::new("/bin/true"),
+            Path::new("true"),
             &Scenario {
                 repetitions: 5,
                 ..scenario("startup", &["--version"])
@@ -695,8 +695,8 @@ mod tests {
 
     #[test]
     fn the_warm_up_starts_the_binary_and_refuses_one_that_fails() {
-        warm_up(Path::new("/bin/true"), &|_: &mut Command| Ok(())).unwrap();
-        let error = warm_up(Path::new("/bin/false"), &|_: &mut Command| Ok(()))
+        warm_up(Path::new("true"), &|_: &mut Command| Ok(())).unwrap();
+        let error = warm_up(Path::new("false"), &|_: &mut Command| Ok(()))
             .expect_err("a failing warm-up must be refused");
         assert!(error.contains("warm-up `--version` failed"), "{error}");
     }

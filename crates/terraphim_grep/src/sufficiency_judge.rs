@@ -77,7 +77,7 @@ impl SufficiencyJudge {
         query: &str,
         exact_aliases: Option<&[String]>,
     ) -> (Sufficiency, SufficiencyMetrics) {
-        let chunks = results.to_chunks();
+        let chunks = results.to_chunks_for(query);
         let coverage = match exact_aliases {
             Some(aliases)
                 if chunks.iter().any(|chunk| {

@@ -172,6 +172,8 @@ pub(crate) enum Command {
     },
     /// Capture and reopen Markdown tasks with conversation or page links
     LinkedTask(crate::linked_task::Args),
+    /// Change a layer through proposals, a gate and human decisions
+    Librarian(crate::librarian::Args),
     /// Manage configuration (show, set, validate, reload)
     Config {
         #[command(subcommand)]
@@ -376,6 +378,12 @@ pub(crate) enum Command {
     /// Session management for AI coding assistant history
     #[cfg(feature = "repl-sessions")]
     Sessions {
+        /// Rebuild the persistent session cache before running the command
+        #[arg(long, conflicts_with = "no_cache")]
+        refresh: bool,
+        /// Bypass persistent session cache reads and writes
+        #[arg(long, conflicts_with = "refresh")]
+        no_cache: bool,
         #[command(subcommand)]
         sub: SessionsSub,
     },

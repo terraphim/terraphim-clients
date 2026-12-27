@@ -1,0 +1,89 @@
+# Firecracker CI (additive Option B workflow).
+#
+# This workflow owns the sealed-Firecracker-compatible lane for this
+# repository: formatting, offline workspace and feature compilation checks,
+# and offline library or manifest tests that do not require host tooling,
+# network access, or a live terraphim_server fixture.
+#
+# .gitea/workflows/native-ci.yml remains untouched and continues to own the
+# native-host lanes: zipsign-dependent release tooling, train-check.sh, live
+# terraphim_server integration tests, cargo-llvm-cov, cargo-nextest, strict
+# MSRV clippy, and integration tests requiring host tooling or services.
+#
+# Runner constraints reflected here:
+# - runs on the terraphim-fc-browser runner (tool_profile: editor-browser)
+#   whose sparse work disk has 16 GiB of headroom;
+# - CARGO_TARGET_DIR is deliberately not unset because /work/target is the
+#   writable target directory inside Firecracker;
+# - cargo-nextest is not installed in the sealed layers, so these lanes use
+#   cargo test;
+# - terraphim-gitea-runner does not apply job-level env maps, so
+#   CARGO_PROFILE_DEV_DEBUG=0 and CARGO_INCREMENTAL=0 are also inlined at the
+#   start of every cargo command;
+# - every run line stays on one line and, after leading VAR=value
+#   assignments, starts with the allowlisted cargo command.
+
+name: fc-ci
+
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: terraphim-fc-browser
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Format check
+        run: CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo fmt --all -- --check
+
+      - name: Workspace check
+        run: CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo check --workspace --offline --locked
+
+      - name: Agent server feature check
+        run: CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo check -p terraphim_agent --features server --all-targets --offline --locked
+
+      # Skips justified by Firecracker run 58947: echo, /bin/true, /bin/false,
+      # and /var/tmp are absent from the minimal Firecracker guest rootfs.
+      # - test_execute_async_captures_stdout spawns echo, which does not exist
+      #   in the guest rootfs.
+      # - test_a_temporary_cleanup_stays_allowed_in_every_spelling and
+      #   test_tmp_cleanup_allows_paths_inside_the_root call
+      #   std::fs::canonicalize on /var/tmp, which is absent.
+      # - test_rm_rf_var_tmp_allowed exercises an rm -rf /var/tmp spelling
+      #   rooted at the missing /var/tmp directory.
+      # - a_measured_scenario_keeps_every_sample_in_run_order and
+      #   the_warm_up_starts_the_binary_and_refuses_one_that_fails spawn
+      #   /bin/true and /bin/false, neither of which exists in the guest.
+      - name: terraphim_agent library tests
+        run: CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test -p terraphim_agent --lib --offline --locked --no-fail-fast -- --skip commands::modes::local::tests::test_execute_async_captures_stdout --skip guard_patterns::tests::test_a_temporary_cleanup_stays_allowed_in_every_spelling --skip guard_patterns::tests::test_rm_rf_var_tmp_allowed --skip guard_patterns::tests::test_tmp_cleanup_allows_paths_inside_the_root --skip perf_gate::tests::a_measured_scenario_keeps_every_sample_in_run_order --skip perf_gate::tests::the_warm_up_starts_the_binary_and_refuses_one_that_fails
+
+      - name: terraphim-cli binary tests
+        run: CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test -p terraphim-cli --bins --offline --locked --no-fail-fast
+
+      - name: terraphim_grep library tests
+        run: CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test -p terraphim_grep --lib --offline --locked --no-fail-fast
+
+      - name: terraphim_mcp library tests
+        run: CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test -p terraphim_mcp --lib --offline --locked --no-fail-fast
+
+      - name: terraphim_mcp_server library tests
+        run: CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test -p terraphim_mcp_server --lib --offline --locked --no-fail-fast
+
+      - name: terraphim_sessions enrichment library tests
+        run: CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test -p terraphim_sessions --features enrichment --lib --offline --locked --no-fail-fast
+
+      # test_check_write_permissions_readonly_dir is skipped because the
+      # Firecracker guest runs as root, bypassing read-only directory write
+      # checks; covered by native-ci.yml.
+      - name: terraphim_update library tests
+        run: CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test -p terraphim_update --lib --offline --locked --no-fail-fast -- --skip platform::tests::test_check_write_permissions_readonly_dir
+
+      # test_generated_legacy_manifest_executes_pre12115_wire_contract is
+      # skipped because it spawns scripts/build-manifest.sh via
+      # `#!/usr/bin/env bash` and then python3, which fails with os error 2
+      # (NotFound) in the minimal Firecracker guest rootfs. Firecracker run
+      # 58966: 9 passed, 1 failed (this test). Covered by native-ci.yml.
+      - name: terraphim_update manifest tests
+        run: CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test -p terraphim_update --test manifest --offline --locked --no-fail-fast -- --skip test_generated_legacy_manifest_executes_pre12115_wire_contract

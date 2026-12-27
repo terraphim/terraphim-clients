@@ -31,10 +31,12 @@ mod cli_helpers;
 mod cli_schema;
 mod decisions;
 mod learn_command;
+mod librarian;
 mod linked_task;
 mod listener;
 mod memory_command;
 mod robot_dispatch;
+mod role_search;
 #[cfg(feature = "server")]
 mod server_command;
 mod shell_dispatch;
@@ -316,6 +318,30 @@ mod tests {
             json.contains("null") || !json.contains("\"title\"") || json.contains("\"title\":null")
         );
     }
+
+    #[test]
+    #[cfg(feature = "repl-sessions")]
+    fn human_session_summaries_include_expandable_id() {
+        use terraphim_sessions::{Message, MessageRole, Session, SessionMetadata};
+
+        let session = Session {
+            id: "codex:session-123".to_string(),
+            source: "codex".to_string(),
+            external_id: "session-123".to_string(),
+            title: Some("Investigate search".to_string()),
+            source_path: std::path::PathBuf::from("session.jsonl"),
+            started_at: None,
+            ended_at: None,
+            messages: vec![Message::text(0, MessageRole::User, "hello")],
+            metadata: SessionMetadata::default(),
+        };
+
+        let list_line = human_session_list_line(&session);
+        let search_line = human_session_search_line(&session);
+        assert!(list_line.contains("[codex:session-123]"));
+        assert!(search_line.contains("[codex:session-123]"));
+        assert!(list_line.contains("1 messages"));
+    }
 }
 
 #[derive(clap::ValueEnum, Debug, Clone, Default)]
@@ -356,10 +382,14 @@ fn resolve_output_config(robot: bool, format: OutputFormat) -> CommandOutputConf
 /// Get the session cache file path
 #[cfg(feature = "repl-sessions")]
 fn get_session_cache_path() -> std::path::PathBuf {
-    let cache_dir = dirs::cache_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("terraphim-agent");
-    std::fs::create_dir_all(&cache_dir).ok();
+    let cache_dir = std::env::var_os("TERRAPHIM_SESSIONS_CACHE_DIR")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            dirs::cache_dir()
+                .unwrap_or_else(|| std::path::PathBuf::from("."))
+                .join("terraphim-agent")
+        });
     cache_dir.join("sessions.json")
 }
 
@@ -436,6 +466,23 @@ mod session_output {
     }
 }
 
+#[cfg(feature = "repl-sessions")]
+fn human_session_list_line(session: &terraphim_sessions::Session) -> String {
+    let title = session.title.as_deref().unwrap_or("(untitled)");
+    format!(
+        "  - {} [{}] ({} messages)",
+        title,
+        session.id,
+        session.message_count()
+    )
+}
+
+#[cfg(feature = "repl-sessions")]
+fn human_session_search_line(session: &terraphim_sessions::Session) -> String {
+    let title = session.title.as_deref().unwrap_or("(untitled)");
+    format!("  - {} [{}]", title, session.id)
+}
+
 fn print_json_output<T: Serialize>(value: &T, mode: CommandOutputMode) -> Result<()> {
     let out = match mode {
         CommandOutputMode::Human => serde_json::to_string_pretty(value)?,
@@ -501,6 +548,9 @@ fn main() -> Result<()> {
         anyhow::ensure!(!cli.server, "linked-task uses the local workspace");
         let format = resolve_output_config(cli.robot, cli.format.clone());
         return linked_task::run(command, format.is_machine_readable());
+    }
+    if let Some(Command::Librarian(command)) = &cli.command {
+        return librarian::run(command, cli.server, cli.robot, &cli.format);
     }
 
     let output = resolve_output_config(cli.robot, cli.format.clone());
@@ -1328,6 +1378,14 @@ async fn handle_replace_command(args: ReplaceArgs, service: &TuiService) -> Resu
         terraphim_hooks::ReplacementService::new(thesaurus.clone()).with_link_type(link_type);
 
     let hook_result = match args.boundary {
+        _ if let Some(term) = role_search::lookup(&thesaurus, &input_text) => {
+            let result = input_text.replacen(
+                input_text.trim(),
+                &format_replacement_link(term, link_type),
+                1,
+            );
+            terraphim_hooks::HookResult::success(input_text.clone(), result)
+        }
         BoundaryMode::None => {
             // Standard replacement - match anywhere
             if args.fail_open {
@@ -1438,6 +1496,11 @@ async fn handle_search_command(
         eprintln!("{}", format_auto_route_line(ar));
     }
 
+    let dictionary = service.get_thesaurus(&role_name).await;
+    let exact = dictionary
+        .as_ref()
+        .ok()
+        .and_then(|dict| role_search::lookup(dict, query));
     let results = if let Some(additional_terms) = terms {
         // Multi-term query with logical operators
         let mut all_terms = vec![query.as_str().to_string()];
@@ -1478,19 +1541,60 @@ async fn handle_search_command(
 
         service.search_with_query(&search_query).await?
     } else {
-        // Single term query
-        let search_query = SearchQuery {
-            search_term: NormalizedTermValue::from(query.as_str()),
+        // Score the canonical phrase in its own right. A multi-term OR
+        // changes graph scores and can hide the direct hit behind the limit.
+        let budget = if output.is_machine_readable() {
+            max_content_length.unwrap_or(if output.robot { 2000 } else { usize::MAX })
+        } else {
+            120
+        };
+        let original = NormalizedTermValue::from(query.as_str());
+        // A role can also return unscored literal hits. Break those ties
+        // before limiting, while preserving backend limits for patterns.
+        let plain_role_query = dictionary.as_ref().is_ok_and(|dict| !dict.is_empty())
+            && !original.as_str().is_empty()
+            && regex::escape(original.as_str()) == original.as_str();
+        let mut search_query = SearchQuery {
+            search_term: exact.map_or_else(|| original.clone(), |term| term.value.clone()),
             search_terms: None,
             operator: None,
             skip: Some(0),
-            limit: Some(*limit),
+            // Any matching record could carry the newest revision. Only
+            // oversample ordinary free text to a bounded candidate window.
+            limit: if exact.is_some()
+                || (plain_role_query && role_search::is_identifier(original.as_str()))
+            {
+                None
+            } else if plain_role_query {
+                Some((*limit).max(32))
+            } else {
+                Some(*limit)
+            },
             include_pinned: *include_pinned,
             role: Some(role_name.clone()),
             layer: Layer::default(),
             min_quality: *min_quality,
         };
-        service.search_with_query(&search_query).await?
+        let mut docs = service.search_with_query(&search_query).await?;
+        if let Some(term) = exact {
+            if term.value != original {
+                search_query.search_term = original.clone();
+                docs.extend(service.search_with_query(&search_query).await?);
+            }
+            role_search::rank(
+                docs,
+                term.value.as_str(),
+                original.as_str(),
+                *include_pinned,
+                *limit,
+                budget,
+            )?
+        } else if plain_role_query {
+            role_search::focus_literal(&mut docs, original.as_str(), budget);
+            docs.into_iter().take(*limit).collect()
+        } else {
+            docs
+        }
     };
 
     let results_count = results.len();
@@ -1560,9 +1664,13 @@ async fn handle_search_command(
             })
             .collect();
 
-        let (concepts_matched, thesaurus_matched) = match service.get_thesaurus(&role_name).await {
+        let (concepts_matched, thesaurus_matched) = match dictionary.as_ref() {
+            Ok(_) if let Some(term) = exact => (
+                vec![term.value.to_string()],
+                vec![query.trim().to_lowercase()],
+            ),
             Ok(thesaurus) => {
-                let concepts = terraphim_automata::compute_concepts_matched(query, &thesaurus);
+                let concepts = terraphim_automata::compute_concepts_matched(query, thesaurus);
                 // `thesaurus_matched` used to be a naive substring scan, so any
                 // term appearing *inside* a longer query word was reported --
                 // the two-letter term `ce` matched `con(ce)pt`. Derive it from
@@ -1738,7 +1846,9 @@ async fn run_offline_command(
 
     match command {
         Command::Roles { sub } => handle_roles_command(sub, &service, personal).await,
-        Command::LinkedTask(_) => unreachable!("handled before service startup"),
+        Command::LinkedTask(_) | Command::Librarian(_) => {
+            unreachable!("handled before service startup")
+        }
         Command::Config { sub } => handle_config_command(sub, &service, personal).await,
         Command::Graph {
             role,
@@ -1890,7 +2000,11 @@ async fn run_offline_command(
         }
 
         #[cfg(feature = "repl-sessions")]
-        Command::Sessions { sub } => handle_sessions_command(sub, &output).await,
+        Command::Sessions {
+            sub,
+            refresh,
+            no_cache,
+        } => handle_sessions_command(sub, refresh, no_cache, &output).await,
         #[cfg(feature = "repl-sessions")]
         Command::Thread { .. } => unreachable!("thread runs before service startup"),
 
@@ -1937,22 +2051,24 @@ async fn run_offline_command(
 // branches on `output.is_machine_readable()` / `output.mode`. It does NOT
 // take `&TuiService`: session state lives in SessionService, and the arm
 // never touches the thesaurus or role index.
-async fn handle_sessions_command(sub: SessionsSub, output: &CommandOutputConfig) -> Result<()> {
+async fn handle_sessions_command(
+    sub: SessionsSub,
+    refresh: bool,
+    no_cache: bool,
+    output: &CommandOutputConfig,
+) -> Result<()> {
     use session_output::*;
     use terraphim_sessions::SessionService;
 
     let service = SessionService::new();
 
-    // Load cached sessions from disk
-    let cache_path = get_session_cache_path();
-    if cache_path.exists()
-        && let Ok(data) = std::fs::read_to_string(&cache_path)
-        && let Ok(cached) = serde_json::from_str::<Vec<terraphim_sessions::Session>>(&data)
-    {
-        service.load_sessions(cached).await;
-        if !output.is_machine_readable() {
-            println!("Loaded sessions from cache.");
-        }
+    if !matches!(&sub, SessionsSub::Sources) {
+        service
+            .load_or_import_persistent(
+                &get_session_cache_path(),
+                terraphim_sessions::SessionCachePolicy { refresh, no_cache },
+            )
+            .await?;
     }
 
     match sub {
@@ -2018,9 +2134,7 @@ async fn handle_sessions_command(sub: SessionsSub, output: &CommandOutputConfig)
             } else {
                 println!("Cached sessions ({} total):", sessions.len());
                 for session in sessions.iter().take(limit) {
-                    let msg_count = session.message_count();
-                    let title = session.title.as_deref().unwrap_or("(untitled)");
-                    println!("  - {} ({} messages)", title, msg_count);
+                    println!("{}", human_session_list_line(session));
                 }
                 if sessions.len() > limit {
                     println!("  ... and {} more", sessions.len() - limit);
@@ -2067,8 +2181,7 @@ async fn handle_sessions_command(sub: SessionsSub, output: &CommandOutputConfig)
             } else {
                 println!("Found {} matching sessions:", results.len());
                 for session in results.iter().take(limit) {
-                    let title = session.title.as_deref().unwrap_or("(untitled)");
-                    println!("  - {}", title);
+                    println!("{}", human_session_search_line(session));
                     for msg in &session.messages {
                         let content_lower = msg.content.to_lowercase();
                         if content_lower.contains(&query.to_lowercase()) {

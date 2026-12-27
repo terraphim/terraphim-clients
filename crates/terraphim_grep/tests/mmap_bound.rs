@@ -117,10 +117,13 @@ fn text_output_names_the_skipped_files() {
 /// A large file is truncated and rewritten in a loop while terraphim-grep
 /// searches its directory. Were the file memory-mapped, a read past the new
 /// end would kill the process with SIGBUS; every run must instead exit 0 and
-/// still find the small file. `--max-results 1000`: with the default 50, the
+/// still find the small file. `--max-results 10000`: with the default 50, the
 /// large file's matches (when the walk reads it mid-rewrite, while small)
 /// filled the results and `small.rs` dropped out (run 11 on bigbox,
-/// 2026-12-12; terraphim-clients#623 is the same behaviour in the tools).
+/// 2026-12-12; terraphim-clients#623 is the same behaviour in the tools). One
+/// file may fill the whole limit since terraphim-clients#676, and `big.rs`
+/// sorts first. Below 256 KiB it holds at most 7,944 matches, so 10,000 always
+/// leaves room for `small.rs`.
 /// Searches per run. Each search hits the truncation race only sometimes, so
 /// this is a stress test, not a deterministic guard (the threshold tests
 /// above are). Planted negative on bigbox, 2026-12-12, size guard removed:
@@ -156,7 +159,7 @@ fn search_survives_concurrent_truncation_of_a_large_file() {
         })
     };
     for run in 0..SEARCHES {
-        let output = search_with("needle_target", root.path(), &["--max-results", "1000"]);
+        let output = search_with("needle_target", root.path(), &["--max-results", "10000"]);
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(
