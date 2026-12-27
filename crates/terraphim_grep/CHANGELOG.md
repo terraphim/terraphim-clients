@@ -18,6 +18,9 @@ All notable changes to terraphim_grep are documented here.
 - A search no longer reads the git status of the repository around the search
   folder (#678). In a home folder that is a repository, that made a search of 188
   small files take 25 seconds.
+- `check-update` succeeds for a copy that a package manager installed (#709). It
+  prints how to update. Before, it printed that text as a refused update and
+  returned exit code 1. `update` still refuses, with exit code 1.
 
 ### Changed
 - `terraphim-grep --json update` searches for "update" (#677). Before, it started

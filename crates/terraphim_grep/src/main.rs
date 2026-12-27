@@ -294,22 +294,19 @@ async fn handle_update_command(command: Command) -> Result<()> {
     match command {
         Command::CheckUpdate => {
             println!("Checking for terraphim-grep updates...");
-            let status = updater.check_update().await?;
             // The exit-code contract says a failed check is a failure: a
             // caller that only looks at the exit code must not read "the
             // check failed" as "there is no update" (terraphim-clients#515).
-            match classify_update_status(status) {
-                UpdateCommandOutcome::Applied(status) => {
-                    println!("{status}");
-                    Ok(())
-                }
-                UpdateCommandOutcome::PackageManagedRefusal { message } => {
-                    eprintln!("{message}");
-                    std::process::exit(1);
-                }
-                UpdateCommandOutcome::Failed { message } => {
+            // A check installs nothing, so a copy that a package manager owns
+            // is reported, not refused (terraphim-clients#709).
+            match updater.check_update().await? {
+                terraphim_update::UpdateStatus::Failed(message) => {
                     eprintln!("Update failed: {message}");
                     std::process::exit(1);
+                }
+                status => {
+                    println!("{status}");
+                    Ok(())
                 }
             }
         }
