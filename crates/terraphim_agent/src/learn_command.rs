@@ -460,15 +460,12 @@ pub(crate) async fn run_learn_command(sub: LearnSub) -> Result<()> {
 
                     let service = SessionService::new();
 
-                    // Load cached sessions from disk
-                    let cache_path = get_session_cache_path();
-                    if cache_path.exists()
-                        && let Ok(data) = std::fs::read_to_string(&cache_path)
-                        && let Ok(cached) =
-                            serde_json::from_str::<Vec<terraphim_sessions::Session>>(&data)
-                    {
-                        service.load_sessions(cached).await;
-                    }
+                    service
+                        .load_or_import_persistent(
+                            &get_session_cache_path(),
+                            terraphim_sessions::SessionCachePolicy::default(),
+                        )
+                        .await?;
 
                     let session = service.get_session(&session_id).await;
                     match session {

@@ -17,7 +17,10 @@ use terraphim_update::{TerraphimUpdater, UpdaterConfig};
 use crate::cli_schema::{Command, CommandOutputMode, ConfigSub, KgSub, RolesSub, SessionsSub};
 use crate::learn_command::run_learn_command;
 use crate::memory_command::run_memory_command;
-use crate::{CommandOutputConfig, print_json_output, session_output, truncate_snippet};
+use crate::{
+    CommandOutputConfig, human_session_list_line, human_session_search_line, print_json_output,
+    session_output, truncate_snippet,
+};
 
 #[cfg(feature = "server")]
 pub(crate) async fn run_server_command(
@@ -323,6 +326,7 @@ pub(crate) async fn run_server_command(
             Ok(())
         }
         Command::LinkedTask(_) => anyhow::bail!("linked-task uses the local workspace"),
+        Command::Librarian(_) => anyhow::bail!("librarian uses a local store"),
         Command::Config { sub } => {
             match sub {
                 ConfigSub::Show => {
@@ -763,7 +767,16 @@ pub(crate) async fn run_server_command(
         }
 
         #[cfg(feature = "repl-sessions")]
-        Command::Sessions { sub } => {
+        Command::Sessions {
+            sub,
+            refresh,
+            no_cache,
+        } => {
+            if refresh || no_cache {
+                anyhow::bail!(
+                    "--refresh and --no-cache are not applicable to sessions in server mode"
+                );
+            }
             use session_output::*;
             use terraphim_sessions::SessionService;
 
@@ -835,9 +848,7 @@ pub(crate) async fn run_server_command(
                         } else {
                             println!("Cached sessions ({} total):", sessions.len());
                             for session in sessions.iter().take(limit) {
-                                let msg_count = session.message_count();
-                                let title = session.title.as_deref().unwrap_or("(untitled)");
-                                println!("  - {} ({} messages)", title, msg_count);
+                                println!("{}", human_session_list_line(session));
                             }
                             if sessions.len() > limit {
                                 println!("  ... and {} more", sessions.len() - limit);
@@ -890,8 +901,7 @@ pub(crate) async fn run_server_command(
                         } else {
                             println!("Found {} matching sessions:", results.len());
                             for session in results.iter().take(limit) {
-                                let title = session.title.as_deref().unwrap_or("(untitled)");
-                                println!("  - {}", title);
+                                println!("{}", human_session_search_line(session));
                                 for msg in &session.messages {
                                     let content_lower = msg.content.to_lowercase();
                                     if content_lower.contains(&query.to_lowercase()) {

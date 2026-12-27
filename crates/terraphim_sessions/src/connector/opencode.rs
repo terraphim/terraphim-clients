@@ -74,6 +74,10 @@ impl SessionConnector for OpenCodeConnector {
         self.sqlite_db_path().or_else(|| self.legacy_path())
     }
 
+    fn fingerprint_paths(&self) -> Vec<PathBuf> {
+        Self::fingerprint_paths_for(self.sqlite_db_path(), self.legacy_path())
+    }
+
     async fn import(&self, options: &ImportOptions) -> Result<Vec<Session>> {
         let mut sessions = if options.path.is_some() {
             self.import_jsonl(options).await?
@@ -91,6 +95,16 @@ impl SessionConnector for OpenCodeConnector {
 }
 
 impl OpenCodeConnector {
+    fn fingerprint_paths_for(
+        sqlite_database: Option<PathBuf>,
+        legacy_directory: Option<PathBuf>,
+    ) -> Vec<PathBuf> {
+        sqlite_database
+            .into_iter()
+            .chain(legacy_directory)
+            .collect()
+    }
+
     /// Path to OpenCode's current SQLite database.
     fn sqlite_db_path(&self) -> Option<PathBuf> {
         dirs::data_local_dir().map(|directory| directory.join("opencode").join("opencode.db"))
@@ -131,15 +145,30 @@ impl OpenCodeConnector {
         )
         .context("Failed to open OpenCode SQLite DB")?;
 
-        let mut statement = connection.prepare(
+        let has_session_v2 = connection
+            .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_v2'")?
+            .exists([])?;
+
+        let legacy_query = if has_session_v2 {
             "SELECT s.id, s.title, s.directory, s.time_created, s.model, s.cost, \
                     s.tokens_input, s.tokens_output, m.id, m.time_created, m.data, \
                     p.id, p.time_created, p.data \
              FROM session s JOIN message m ON m.session_id = s.id \
              JOIN part p ON p.message_id = m.id \
              WHERE json_extract(p.data, '$.type') = 'text' \
-             ORDER BY s.id, m.time_created, p.id",
-        )?;
+               AND NOT EXISTS (SELECT 1 FROM session_v2 v2 WHERE v2.id = s.id) \
+             ORDER BY s.id, m.time_created, p.id"
+        } else {
+            "SELECT s.id, s.title, s.directory, s.time_created, s.model, s.cost, \
+                    s.tokens_input, s.tokens_output, m.id, m.time_created, m.data, \
+                    p.id, p.time_created, p.data \
+             FROM session s JOIN message m ON m.session_id = s.id \
+             JOIN part p ON p.message_id = m.id \
+             WHERE json_extract(p.data, '$.type') = 'text' \
+             ORDER BY s.id, m.time_created, p.id"
+        };
+
+        let mut statement = connection.prepare(legacy_query)?;
 
         let rows = statement
             .query_map([], |row| {
@@ -252,6 +281,116 @@ impl OpenCodeConnector {
             messages[message_index].parts.push(text);
         }
 
+        if has_session_v2 {
+            let mut statement = connection.prepare(
+                "SELECT s.id, s.title, s.directory, s.time_created, s.model, s.cost, \
+                        s.tokens_input, s.tokens_output, m.id, m.time_created, m.type, m.data \
+                 FROM session_v2 s JOIN session_message m ON m.session_id = s.id \
+                 ORDER BY s.id, m.seq, m.id",
+            )?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<f64>>(5)?,
+                        row.get::<_, Option<i64>>(6)?,
+                        row.get::<_, Option<i64>>(7)?,
+                        row.get::<_, String>(8)?,
+                        row.get::<_, i64>(9)?,
+                        row.get::<_, String>(10)?,
+                        row.get::<_, String>(11)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+
+            for (
+                session_id,
+                title,
+                directory,
+                _session_created,
+                model,
+                cost,
+                tokens_input,
+                tokens_output,
+                message_id,
+                message_created,
+                message_type,
+                message_data,
+            ) in rows
+            {
+                let text = serde_json::from_str::<serde_json::Value>(&message_data)
+                    .ok()
+                    .map(|value| {
+                        if let Some(text) = value.get("text").and_then(|text| text.as_str()) {
+                            return text.to_string();
+                        }
+                        value
+                            .get("content")
+                            .and_then(|content| content.as_array())
+                            .into_iter()
+                            .flatten()
+                            .filter(|part| {
+                                part.get("type").and_then(|kind| kind.as_str()) == Some("text")
+                            })
+                            .filter_map(|part| part.get("text").and_then(|text| text.as_str()))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                if text.is_empty() {
+                    continue;
+                }
+                let role = match message_type.as_str() {
+                    "user" => MessageRole::User,
+                    "assistant" => MessageRole::Assistant,
+                    _ => MessageRole::Other,
+                };
+                let timestamp = jiff::Timestamp::from_millisecond(message_created).ok();
+                let (_, messages, message_indices) =
+                    session_map.entry(session_id.clone()).or_insert_with(|| {
+                        let extra = serde_json::json!({
+                            "cost": cost,
+                            "tokens_input": tokens_input,
+                            "tokens_output": tokens_output,
+                        });
+                        (
+                            Session {
+                                id: format!("opencode:{session_id}"),
+                                source: "opencode".into(),
+                                external_id: session_id,
+                                title,
+                                source_path: db_path.to_path_buf(),
+                                started_at: timestamp,
+                                ended_at: timestamp,
+                                messages: Vec::new(),
+                                metadata: SessionMetadata::new(
+                                    directory,
+                                    model,
+                                    vec!["opencode".into()],
+                                    extra,
+                                ),
+                            },
+                            Vec::new(),
+                            HashMap::new(),
+                        )
+                    });
+                let message_index = *message_indices.entry(message_id).or_insert_with(|| {
+                    let index = messages.len();
+                    messages.push(PendingMessage {
+                        role,
+                        created_at: timestamp,
+                        parts: Vec::new(),
+                    });
+                    index
+                });
+                messages[message_index].parts.push(text);
+            }
+        }
+
         let mut sessions = Vec::new();
         for (_, (mut session, messages, _)) in session_map {
             for (idx, message) in messages.into_iter().enumerate() {
@@ -361,6 +500,58 @@ impl OpenCodeConnector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{SessionCacheOutcome, SessionCachePolicy, SessionService};
+
+    struct LegacyOnlyOpenCodeConnector {
+        sqlite_database: PathBuf,
+        legacy_directory: PathBuf,
+    }
+
+    #[async_trait]
+    impl SessionConnector for LegacyOnlyOpenCodeConnector {
+        fn source_id(&self) -> &str {
+            "opencode"
+        }
+
+        fn display_name(&self) -> &str {
+            "OpenCode"
+        }
+
+        fn detect(&self) -> ConnectorStatus {
+            ConnectorStatus::Available {
+                path: self.legacy_directory.clone(),
+                sessions_estimate: Some(1),
+            }
+        }
+
+        fn default_path(&self) -> Option<PathBuf> {
+            Some(self.sqlite_database.clone())
+        }
+
+        fn fingerprint_paths(&self) -> Vec<PathBuf> {
+            OpenCodeConnector::fingerprint_paths_for(
+                Some(self.sqlite_database.clone()),
+                Some(self.legacy_directory.clone()),
+            )
+        }
+
+        async fn import(&self, options: &ImportOptions) -> Result<Vec<Session>> {
+            let options = options.clone().with_path(self.legacy_directory.clone());
+            OpenCodeConnector.import(&options).await
+        }
+    }
+
+    fn legacy_registry(
+        sqlite_database: PathBuf,
+        legacy_directory: PathBuf,
+    ) -> super::super::ConnectorRegistry {
+        super::super::ConnectorRegistry::with_connectors(vec![Box::new(
+            LegacyOnlyOpenCodeConnector {
+                sqlite_database,
+                legacy_directory,
+            },
+        )])
+    }
 
     #[test]
     fn test_connector_source_id() {
@@ -455,6 +646,64 @@ mod tests {
 
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].messages.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn appending_legacy_prompt_invalidates_the_persistent_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_directory = dir.path().join(".local/state/opencode");
+        let history = legacy_directory.join("prompt-history.jsonl");
+        let sqlite_database = dir.path().join(".local/share/opencode/opencode.db");
+        let cache = dir.path().join("cache/sessions.json");
+        std::fs::create_dir_all(&legacy_directory).unwrap();
+        std::fs::write(
+            &history,
+            r#"{"input":"first prompt","parts":[],"mode":"normal"}"#,
+        )
+        .unwrap();
+
+        let cold = SessionService::with_registry(legacy_registry(
+            sqlite_database.clone(),
+            legacy_directory.clone(),
+        ));
+        assert_eq!(
+            cold.load_or_import_persistent(&cache, SessionCachePolicy::default())
+                .await
+                .unwrap(),
+            SessionCacheOutcome::Rebuilt
+        );
+        assert_eq!(cold.list_sessions().await[0].messages.len(), 1);
+
+        let warm = SessionService::with_registry(legacy_registry(
+            sqlite_database.clone(),
+            legacy_directory.clone(),
+        ));
+        assert_eq!(
+            warm.load_or_import_persistent(&cache, SessionCachePolicy::default())
+                .await
+                .unwrap(),
+            SessionCacheOutcome::Hit
+        );
+
+        std::fs::write(
+            &history,
+            concat!(
+                "{\"input\":\"first prompt\",\"parts\":[],\"mode\":\"normal\"}\n",
+                "{\"input\":\"second prompt\",\"parts\":[],\"mode\":\"normal\"}"
+            ),
+        )
+        .unwrap();
+
+        let changed =
+            SessionService::with_registry(legacy_registry(sqlite_database, legacy_directory));
+        assert_eq!(
+            changed
+                .load_or_import_persistent(&cache, SessionCachePolicy::default())
+                .await
+                .unwrap(),
+            SessionCacheOutcome::Rebuilt
+        );
+        assert_eq!(changed.list_sessions().await[0].messages.len(), 2);
     }
 
     #[cfg(feature = "opencode-connector")]
@@ -696,6 +945,52 @@ mod tests {
         assert_eq!(sessions[0].messages.len(), 2);
         assert_eq!(sessions[0].messages[0].role, MessageRole::User);
         assert_eq!(sessions[0].messages[0].content, "question");
+        assert_eq!(sessions[0].messages[1].role, MessageRole::Assistant);
+        assert_eq!(sessions[0].messages[1].content, "answer");
+    }
+
+    #[cfg(feature = "opencode-connector")]
+    #[tokio::test]
+    async fn test_import_sqlite_session_v2() {
+        use rusqlite::Connection;
+
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("opencode.db");
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT,
+                    time_created INTEGER, model TEXT, cost REAL, tokens_input INTEGER,
+                    tokens_output INTEGER);
+                 CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+                    time_created INTEGER NOT NULL, data TEXT NOT NULL);
+                 CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL,
+                    time_created INTEGER NOT NULL, data TEXT NOT NULL);
+                 CREATE TABLE session_v2 (id TEXT PRIMARY KEY, title TEXT, directory TEXT,
+                    time_created INTEGER NOT NULL, model TEXT, cost REAL,
+                    tokens_input INTEGER, tokens_output INTEGER);
+                 CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+                    type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL,
+                    data TEXT NOT NULL);
+                 INSERT INTO session_v2 VALUES
+                    ('s2', 'Current session', '/tmp/project', 1000, 'test-model', 0.5, 12, 24);
+                 INSERT INTO session_message VALUES
+                    ('m1', 's2', 'user', 0, 1000, '{\"text\":\"question\"}'),
+                    ('m2', 's2', 'assistant', 1, 2000,
+                     '{\"agent\":\"build\",\"model\":\"test-model\",\"content\":[{\"type\":\"reasoning\",\"text\":\"considering\"},{\"type\":\"text\",\"text\":\"answer\"}]}');",
+            )
+            .unwrap();
+        drop(connection);
+
+        let sessions = OpenCodeConnector
+            .import_sqlite(&database, &ImportOptions::default())
+            .await
+            .unwrap();
+
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "opencode:s2");
+        assert_eq!(sessions[0].messages.len(), 2);
+        assert_eq!(sessions[0].messages[0].role, MessageRole::User);
         assert_eq!(sessions[0].messages[1].role, MessageRole::Assistant);
         assert_eq!(sessions[0].messages[1].content, "answer");
     }

@@ -189,6 +189,27 @@ terraphim-agent linked-task --workspace "$PWD" show CAPTURE_ID
 
 Use `--tracker-url` to link an existing issue. Omit `--id` to start a separate capture. To retry an automated capture, supply the same ULID and draft. Receipts live in the current user's local application data directory under `terraphim/linked-tasks`. A pending receipt retains the tracker URL if the note moved or a write failed.
 
+## Librarian
+
+`librarian` changes a layer of terms, norms and rules only through proposals, a machine gate and recorded human decisions. The store keeps every revision. No model is called.
+
+```bash
+terraphim-agent librarian --host HOST --sources SOURCES harvest STORE RUN
+terraphim-agent librarian --host HOST --sources SOURCES gate STORE PROPOSALS RUN
+terraphim-agent librarian --host HOST --sources SOURCES status PROPOSALS RUN
+terraphim-agent librarian --host HOST --sources SOURCES apply STORE PROPOSALS RUN
+```
+
+`HOST` is a program that holds the source text and the checks that depend on it. The agent runs `HOST host SOURCES` and exchanges one JSON value per line. The host first writes one line:
+
+```json
+{"units": {"ID": {"context": "law", "text": "..."}}, "public": ["law"], "prompt": "SHA", "prompts": {"add_norm": "SHA"}}
+```
+
+`prompt` is the hash of the current judge prompt, and `prompts` names the operations that use another one. The agent then sends `{"check": LAYER}` or `{"harvest": LAYER}`. The host answers a check with `{"alarms": [...], "unchecked": [...]}` and a harvest with a list of candidates. If the host stops, the command fails and the store is unchanged.
+
+With `--robot` or `--format json`, each action prints one JSON envelope: the candidate counts, the gate report, the states, or the applied revision.
+
 ## Testing
 
 ```bash

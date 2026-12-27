@@ -26,13 +26,19 @@
 // exceptions - see the `no_new_unsafe_sites` guard.
 #![forbid(unsafe_code)]
 
+mod collector;
 pub mod error;
+#[cfg(feature = "code-search")]
+mod file_list;
 mod folder;
 pub mod hybrid_searcher;
 pub mod kg_curation;
 #[cfg(feature = "llm")]
 pub mod openrouter_client;
+#[cfg(feature = "code-search")]
+mod passages;
 pub mod path_guard;
+pub mod question;
 pub mod rlm_context;
 pub mod signatures;
 pub mod sufficiency_judge;
@@ -45,8 +51,8 @@ pub use folder::{
 };
 pub use hybrid_searcher::{
     ConceptFiles, DEFAULT_KG_BOOST_WEIGHT, FileMatch, GrepOptions, Haystack, HybridResults,
-    HybridSearcher, KgConcept, RetrievedChunk, boost_chunks_with_kg, score_kg_boost,
-    search_file_names,
+    HybridSearcher, KgConcept, RetrievedChunk, SearchTruncation, boost_chunks_with_kg,
+    score_kg_boost, search_file_names,
 };
 pub use kg_curation::KgCurationRlm;
 pub use path_guard::reject_hostile_tree;
@@ -86,6 +92,28 @@ pub struct GrepStats {
     pub rlm_latency_ms: Option<u64>,
     pub chunks_returned: usize,
     pub kg_hits: usize,
+}
+
+/// How the chunks of a search were found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum MatchedBy {
+    /// Lines that hold the query as one phrase. Also reported when nothing was
+    /// found at all.
+    Phrase,
+    /// Passages ranked for the words of the query (#679).
+    Question,
+}
+
+/// The result of [`TerraphimGrep::search_phrase_or_question`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct SearchOutcome {
+    pub result: GrepResult,
+    /// Counts matching lines for a phrase, and passages for a question.
+    pub truncation: SearchTruncation,
+    pub matched_by: MatchedBy,
 }
 
 pub struct TerraphimGrep {
@@ -202,18 +230,155 @@ impl TerraphimGrep {
     }
 
     pub async fn search(&self, query: &str, options: GrepOptions) -> Result<GrepResult> {
+        let (result, _) = self.search_with_truncation(query, options).await?;
+        Ok(result)
+    }
+
+    /// Like [`TerraphimGrep::search`], and also reports whether matching lines
+    /// were left out of the result (#676).
+    pub async fn search_with_truncation(
+        &self,
+        query: &str,
+        options: GrepOptions,
+    ) -> Result<(GrepResult, SearchTruncation)> {
         let start = std::time::Instant::now();
-
-        if options.force_rlm {
-            return self.search_with_rlm(query, options, start).await;
-        }
-
-        let hybrid_results = self
+        let phrase = self
             .hybrid_searcher
-            .search(query, &options)
+            .search_phrase(query, &options)
+            .await
+            .map_err(TerraphimGrepError::SearchFailed)?;
+        let result = self
+            .phrase_result(query, options, phrase.results, start)
+            .await?;
+        Ok((result, phrase.truncation))
+    }
+
+    /// Like [`TerraphimGrep::search_with_truncation`], and answers a question
+    /// that matches nothing as a phrase with the passages that rank best for its
+    /// words (#679).
+    ///
+    /// A query is a question when it has three or more words, not counting file
+    /// filters such as `*.md`, and at least two different words give
+    /// [`question::question_terms`]. The passages are windows of
+    /// [`question::WINDOW_LINES`] lines of the same files, in path and line
+    /// order. They fill [`question::SEARCH_TOKEN_BUDGET`], or
+    /// [`question::ANSWER_TOKEN_BUDGET`] when the options ask for the model, and
+    /// number at most `max_results`.
+    pub async fn search_phrase_or_question(
+        &self,
+        query: &str,
+        options: GrepOptions,
+    ) -> Result<SearchOutcome> {
+        let start = std::time::Instant::now();
+        let phrase = self
+            .hybrid_searcher
+            .search_phrase(query, &options)
             .await
             .map_err(TerraphimGrepError::SearchFailed)?;
 
+        #[cfg(feature = "code-search")]
+        if phrase.truncation.matches_found == 0
+            && let Some(question) = passages::Question::parse(query)
+        {
+            let ranked = passages::RankedPassages::rank(&question, phrase.searched)
+                .map_err(TerraphimGrepError::SearchFailed)?;
+            if ranked.count() > 0 {
+                return self
+                    .question_outcome(query, options, phrase.results, ranked, start)
+                    .await;
+            }
+        }
+
+        let result = self
+            .phrase_result(query, options, phrase.results, start)
+            .await?;
+        Ok(SearchOutcome {
+            result,
+            truncation: phrase.truncation,
+            matched_by: MatchedBy::Phrase,
+        })
+    }
+
+    #[cfg(feature = "code-search")]
+    async fn question_outcome(
+        &self,
+        query: &str,
+        options: GrepOptions,
+        phrase_results: HybridResults,
+        ranked: passages::RankedPassages,
+        start: std::time::Instant,
+    ) -> Result<SearchOutcome> {
+        let for_model = Self::rlm_requested(&options);
+        let budget = if for_model {
+            question::ANSWER_TOKEN_BUDGET
+        } else {
+            question::SEARCH_TOKEN_BUDGET
+        };
+        let chunks = ranked.read_best(budget, options.max_results, options.haystack);
+        let returned = chunks.len();
+
+        let result = if returned == 0 {
+            // Every ranked passage is over a limit. There is no context for the
+            // model, so this goes the way of a phrase that is not found.
+            let mut result = self
+                .phrase_result(query, options, phrase_results, start)
+                .await?;
+            if matches!(result.sufficiency, SufficiencyState::RlmInsufficient) {
+                result.sufficiency_explanation = format!(
+                    "No exact match; {} passages were ranked for the words of the question, but \
+                     none could be returned within the result limit and the budget of {budget} \
+                     tokens.",
+                    ranked.count(),
+                );
+            }
+            result
+        } else if for_model {
+            self.search_with_rlm_fallback(query, options, chunks, phrase_results, start, None)
+                .await?
+        } else {
+            let explanation = format!(
+                "No exact match; returning {returned} of {} passages ranked for the words of the \
+                 question (pass --answer or --force-rlm to synthesise).",
+                ranked.count(),
+            );
+            let search_latency_ms = start.elapsed().as_millis() as u64;
+            Self::search_only_result(chunks, phrase_results, search_latency_ms, explanation)
+        };
+        Ok(SearchOutcome {
+            result,
+            truncation: SearchTruncation {
+                truncated: returned < ranked.count(),
+                matches_found: ranked.count(),
+                matches_found_is_lower_bound: false,
+                matches_returned: returned,
+            },
+            matched_by: MatchedBy::Question,
+        })
+    }
+
+    async fn phrase_result(
+        &self,
+        query: &str,
+        options: GrepOptions,
+        hybrid_results: HybridResults,
+        start: std::time::Instant,
+    ) -> Result<GrepResult> {
+        if options.force_rlm {
+            self.search_with_rlm(query, options, hybrid_results, start)
+                .await
+        } else {
+            self.judge_results(query, options, hybrid_results, start)
+                .await
+        }
+    }
+
+    async fn judge_results(
+        &self,
+        query: &str,
+        options: GrepOptions,
+        hybrid_results: HybridResults,
+        start: std::time::Instant,
+    ) -> Result<GrepResult> {
         let search_latency_ms = start.elapsed().as_millis() as u64;
 
         let (sufficiency, metrics) = self.sufficiency_judge.judge_with_aliases(
@@ -231,7 +396,7 @@ impl TerraphimGrep {
                     chunks,
                     hybrid_results,
                     start,
-                    metrics,
+                    Some(metrics),
                 )
                 .await
             }
@@ -296,7 +461,7 @@ impl TerraphimGrep {
                     chunks,
                     hybrid_results,
                     start,
-                    metrics,
+                    Some(metrics),
                 )
                 .await
             }
@@ -319,14 +484,14 @@ impl TerraphimGrep {
                         ),
                     ));
                 }
-                chunks.extend(hybrid_results.to_chunks());
+                chunks.extend(hybrid_results.to_chunks_for(query));
                 self.search_with_rlm_fallback(
                     query,
                     options,
                     chunks,
                     hybrid_results,
                     start,
-                    metrics,
+                    Some(metrics),
                 )
                 .await
             }
@@ -367,6 +532,8 @@ impl TerraphimGrep {
         }
     }
 
+    /// Sends the chunks to the model. `metrics` are those of the sufficiency
+    /// judge, or `None` when the chunks are passages ranked for a question.
     #[cfg(feature = "llm")]
     async fn search_with_rlm_fallback(
         &self,
@@ -375,9 +542,15 @@ impl TerraphimGrep {
         chunks: Vec<RetrievedChunk>,
         hybrid_results: HybridResults,
         start: std::time::Instant,
-        metrics: SufficiencyMetrics,
+        metrics: Option<SufficiencyMetrics>,
     ) -> Result<GrepResult> {
         let rlm_start = std::time::Instant::now();
+        let measured = metrics.map(|metrics| {
+            format!(
+                "coverage {:.2}, KG confidence {:.2}",
+                metrics.coverage, metrics.kg_confidence
+            )
+        });
 
         let ctx = RlmContext::new(query.to_string())
             .with_chunks(chunks.clone())
@@ -422,13 +595,17 @@ impl TerraphimGrep {
                 chunks_returned: chunks.len(),
                 kg_hits: hybrid_results.kg_concepts.len(),
             };
+            let evidence = match measured {
+                Some(measured) => format!("{} chunks, {measured}", chunks.len()),
+                None => format!(
+                    "no exact match, {} passages ranked for the words of the question",
+                    chunks.len()
+                ),
+            };
             return Ok(GrepResult {
                 sufficiency_explanation: format!(
-                    "LLM synthesis was requested ({} chunks, coverage {:.2}, KG confidence \
-                     {:.2}) but no LLM client is configured; returning the search results as-is.",
-                    chunks.len(),
-                    metrics.coverage,
-                    metrics.kg_confidence,
+                    "LLM synthesis was requested ({evidence}) but no LLM client is configured; \
+                     returning the search results as-is."
                 ),
                 chunks,
                 answer: None,
@@ -486,33 +663,24 @@ impl TerraphimGrep {
             let _ = kg_curation.extract_and_index(query, &llm_response).await;
         }
 
+        let found = match measured {
+            Some(measured) => format!("Found {} chunks ({measured})", chunks.len()),
+            None => format!(
+                "No exact match; {} passages ranked for the words of the question went to the LLM",
+                chunks.len()
+            ),
+        };
         let sufficiency_explanation = if !options.include_answer {
             format!(
-                "Found {} chunks (coverage {:.2}, KG confidence {:.2}); the LLM reviewed \
-                 the context in {}ms, but no structured answer was requested, so retrieved \
-                 chunks are returned without an answer object.",
-                chunks.len(),
-                metrics.coverage,
-                metrics.kg_confidence,
-                rlm_latency_ms,
+                "{found}; the LLM reviewed the context in {rlm_latency_ms}ms, but no structured \
+                 answer was requested, so retrieved chunks are returned without an answer object."
             )
         } else if answer.is_some() {
-            format!(
-                "Found {} chunks (coverage {:.2}, KG confidence {:.2}); the answer was \
-                 synthesised by the LLM in {}ms.",
-                chunks.len(),
-                metrics.coverage,
-                metrics.kg_confidence,
-                rlm_latency_ms,
-            )
+            format!("{found}; the answer was synthesised by the LLM in {rlm_latency_ms}ms.")
         } else {
             format!(
-                "Found {} chunks (coverage {:.2}, KG confidence {:.2}); the LLM response \
-                 could not be parsed as a structured answer, so no answer object is \
-                 returned. Retrieved chunks remain valid.",
-                chunks.len(),
-                metrics.coverage,
-                metrics.kg_confidence,
+                "{found}; the LLM response could not be parsed as a structured answer, so no \
+                 answer object is returned. Retrieved chunks remain valid."
             )
         };
 
@@ -535,7 +703,7 @@ impl TerraphimGrep {
         _chunks: Vec<RetrievedChunk>,
         _hybrid_results: HybridResults,
         _start: std::time::Instant,
-        _metrics: SufficiencyMetrics,
+        _metrics: Option<SufficiencyMetrics>,
     ) -> Result<GrepResult> {
         Err(TerraphimGrepError::LlmNotConfigured(
             "LLM feature not enabled".to_string(),
@@ -546,14 +714,9 @@ impl TerraphimGrep {
         &self,
         query: &str,
         options: GrepOptions,
+        hybrid_results: HybridResults,
         start: std::time::Instant,
     ) -> Result<GrepResult> {
-        let hybrid_results = self
-            .hybrid_searcher
-            .search(query, &options)
-            .await
-            .map_err(TerraphimGrepError::SearchFailed)?;
-
         let (_sufficiency, metrics) = self.sufficiency_judge.judge_with_aliases(
             &hybrid_results,
             query,
@@ -563,10 +726,10 @@ impl TerraphimGrep {
         self.search_with_rlm_fallback(
             query,
             options,
-            hybrid_results.to_chunks(),
+            hybrid_results.to_chunks_for(query),
             hybrid_results,
             start,
-            metrics,
+            Some(metrics),
         )
         .await
     }

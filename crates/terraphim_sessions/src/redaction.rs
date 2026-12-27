@@ -23,10 +23,6 @@ const SECRET_PATTERNS: &[(&str, &str)] = &[
     // AWS Access Key IDs: long-term (AKIA) and temporary (ASIA)
     (r"AKIA[A-Z0-9]{16}", "[AWS_KEY_REDACTED]"),
     (r"ASIA[A-Z0-9]{16}", "[AWS_KEY_REDACTED]"),
-    // Anthropic API keys (must precede the generic sk- pattern)
-    (r"sk-ant-[A-Za-z0-9\-_]{20,}", "[ANTHROPIC_KEY_REDACTED]"),
-    // OpenAI / generic sk- API keys
-    (r"sk-[A-Za-z0-9\-_]{20,}", "[OPENAI_KEY_REDACTED]"),
     // Stripe live secret and restricted keys
     (r"\b[sr]k_live_[A-Za-z0-9]{20,}", "[STRIPE_KEY_REDACTED]"),
     // xAI API keys
@@ -35,7 +31,7 @@ const SECRET_PATTERNS: &[(&str, &str)] = &[
     (r"\bAIza[0-9A-Za-z\-_]{35}", "[GOOGLE_API_KEY_REDACTED]"),
     // Hugging Face access tokens
     (r"\bhf_[A-Za-z0-9]{30,}", "[HUGGINGFACE_TOKEN_REDACTED]"),
-    // Slack tokens
+    // Slack tokens are distinctive enough to match without a prefix anchor.
     (r"xox[baprs]-[A-Za-z0-9\-]+", "[SLACK_TOKEN_REDACTED]"),
     // GitHub tokens: personal, OAuth, user-to-server, server-to-server,
     // refresh, and fine-grained personal access tokens
@@ -82,6 +78,9 @@ const SECRET_PATTERNS: &[(&str, &str)] = &[
 /// set per message. `OnceLock` keeps the build cost to one pay-up-front.
 static COMPILED_PATTERNS: std::sync::OnceLock<Vec<(Regex, &'static str)>> =
     std::sync::OnceLock::new();
+static ANTHROPIC_KEY_PATTERN: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+static OPENAI_KEY_PATTERN: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+static ESCAPED_PREFIX_PATTERN: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
 
 fn compiled_patterns() -> &'static [(Regex, &'static str)] {
     COMPILED_PATTERNS.get_or_init(|| {
@@ -102,7 +101,84 @@ pub fn redact_session_content(text: &str) -> String {
     for (re, replacement) in compiled_patterns() {
         result = re.replace_all(&result, *replacement).to_string();
     }
+    let anthropic = ANTHROPIC_KEY_PATTERN
+        .get_or_init(|| Regex::new(r"sk-ant-[A-Za-z0-9\-_]{20,}").expect("valid regex"));
+    let openai = OPENAI_KEY_PATTERN
+        .get_or_init(|| Regex::new(r"sk-[A-Za-z0-9\-_]{20,}").expect("valid regex"));
+    result = redact_sk_keys(&result, anthropic, "[ANTHROPIC_KEY_REDACTED]");
+    result = redact_sk_keys(&result, openai, "[OPENAI_KEY_REDACTED]");
     result
+}
+
+fn redact_sk_keys(text: &str, pattern: &Regex, replacement: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut copied_until = 0;
+    for matched in pattern.find_iter(text) {
+        result.push_str(&text[copied_until..matched.start()]);
+        if should_preserve_sk_word(text, matched.start(), matched.as_str()) {
+            result.push_str(matched.as_str());
+        } else {
+            result.push_str(replacement);
+        }
+        copied_until = matched.end();
+    }
+    result.push_str(&text[copied_until..]);
+    result
+}
+
+fn should_preserve_sk_word(text: &str, start: usize, token: &str) -> bool {
+    let body = token.strip_prefix("sk-").unwrap_or(token);
+    let segments: Vec<_> = body.split(['-', '_']).collect();
+    let helicone_shaped_suffix = segments.iter().rev().take(4).count() == 4
+        && segments
+            .iter()
+            .rev()
+            .take(4)
+            .all(|segment| segment.len() == 7 && is_ascii_lowercase_word(segment));
+    let looks_like_prose = body.contains('-')
+        && !body.bytes().any(|byte| byte.is_ascii_uppercase())
+        && segments
+            .iter()
+            .all(|segment| is_ascii_lowercase_word(segment) || is_short_number_or_version(segment))
+        && !helicone_shaped_suffix;
+    if !looks_like_prose {
+        return false;
+    }
+
+    let prefix = &text[..start];
+    if prefix_ends_with_escape(prefix) {
+        return false;
+    }
+
+    let immediately_preceded_by_letter = prefix
+        .as_bytes()
+        .last()
+        .is_some_and(u8::is_ascii_alphabetic);
+    let embedded_hyphenated_word = prefix
+        .strip_suffix('-')
+        .and_then(|before_hyphen| before_hyphen.as_bytes().last())
+        .is_some_and(u8::is_ascii_lowercase);
+    immediately_preceded_by_letter || embedded_hyphenated_word
+}
+
+fn is_ascii_lowercase_word(segment: &str) -> bool {
+    !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_lowercase())
+}
+
+fn is_short_number_or_version(segment: &str) -> bool {
+    let digits = segment.strip_prefix('v').unwrap_or(segment);
+    (1..=4).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn prefix_ends_with_escape(prefix: &str) -> bool {
+    ESCAPED_PREFIX_PATTERN
+        .get_or_init(|| {
+            Regex::new(
+                r"(?i)(?:\\u[0-9a-f]{4}|\\x[0-9a-f]{2}|\\[befnrt]|\\e\[[0-9;:]*[a-z]|%[0-9a-f]{2}|%25[0-9a-f]{2}|\x1b(?:\[[0-9;:]*[a-z]|\([a-z]))$",
+            )
+            .expect("valid regex")
+        })
+        .is_match(prefix)
 }
 
 /// Redact secrets from all text fields in a message in place.
@@ -117,17 +193,22 @@ pub(crate) fn redact_message(msg: &mut Message) {
             ContentBlock::ToolResult { content, .. } => {
                 *content = redact_session_content(content);
             }
-            // ToolUse.input is serde_json::Value (structured data) — redacting arbitrary
-            // JSON values risks corrupting structure. Image blocks are binary. Skip both.
-            ContentBlock::ToolUse { .. } | ContentBlock::Image { .. } => {}
+            ContentBlock::ToolUse { id, name, input } => {
+                *id = redact_session_content(id);
+                *name = redact_session_content(name);
+                redact_json_value(input);
+                redact_json_keys(input);
+            }
+            ContentBlock::Image { source } => *source = redact_session_content(source),
         }
     }
 }
 
-/// Redact secrets from all messages and metadata across a slice of sessions.
+/// Redact secrets from all messages and non-identity metadata across sessions.
+/// Source paths remain usable locators and are excluded at the import boundary.
 pub(crate) fn redact_sessions(sessions: &mut [Session]) {
     for session in sessions {
-        redact_session_metadata(session);
+        redact_session_metadata_fields(session);
         for msg in &mut session.messages {
             redact_message(msg);
         }
@@ -213,13 +294,17 @@ pub fn redact_record_body(body: &mut RecordBody) {
 /// model, tags and every string in the connector's extra metadata (where
 /// connectors keep the working directory, git remote URL and branch).
 pub fn redact_session_metadata(session: &mut Session) {
-    if let Some(title) = session.title.as_mut() {
-        *title = redact_session_content(title);
-    }
     let source_path = session.source_path.to_string_lossy();
     let redacted_source = redact_session_content(&source_path);
     if redacted_source != source_path {
         session.source_path = redacted_source.into();
+    }
+    redact_session_metadata_fields(session);
+}
+
+fn redact_session_metadata_fields(session: &mut Session) {
+    if let Some(title) = session.title.as_mut() {
+        *title = redact_session_content(title);
     }
     let metadata = &mut session.metadata;
     for field in [metadata.project_path.as_mut(), metadata.model.as_mut()]
@@ -246,6 +331,275 @@ mod tests {
             "key should be redacted"
         );
         assert!(redacted.contains("[OPENAI_KEY_REDACTED]"));
+    }
+
+    #[test]
+    fn redacts_api_keys_after_encoded_and_non_letter_prefixes() {
+        let secrets = [
+            (format!("sk-{}", "O".repeat(30)), "[OPENAI_KEY_REDACTED]"),
+            (
+                format!("sk-ant-api03-{}", "A".repeat(30)),
+                "[ANTHROPIC_KEY_REDACTED]",
+            ),
+            (format!("xoxb-{}", "S".repeat(30)), "[SLACK_TOKEN_REDACTED]"),
+        ];
+        let prefixes = [
+            "",
+            "_",
+            r"\n",
+            r"\t",
+            "%3D",
+            "\u{1b}[32m",
+            r"\x1b[32m",
+            r"\u001b[32m",
+            " ",
+            "\"",
+            "=",
+            ":",
+        ];
+
+        for (secret, replacement) in &secrets {
+            for prefix in prefixes {
+                assert_eq!(
+                    redact_session_content(&format!("{prefix}{secret}")),
+                    format!("{prefix}{replacement}"),
+                    "failed to redact {secret} after prefix {prefix:?}"
+                );
+            }
+        }
+
+        let first = &secrets[0].0;
+        let second = &secrets[1].0;
+        assert_eq!(
+            redact_session_content(&format!("_{first} _{second}")),
+            "_[OPENAI_KEY_REDACTED] _[ANTHROPIC_KEY_REDACTED]"
+        );
+    }
+
+    #[test]
+    fn redacts_api_keys_after_round_four_bypass_prefixes() {
+        let secrets = [
+            (format!("sk-{}", "a1".repeat(15)), "[OPENAI_KEY_REDACTED]"),
+            (
+                format!("sk-ant-api03-{}", "a1".repeat(15)),
+                "[ANTHROPIC_KEY_REDACTED]",
+            ),
+            (
+                format!("xoxb-{}", "a1".repeat(15)),
+                "[SLACK_TOKEN_REDACTED]",
+            ),
+        ];
+        let prefixes = [
+            r"\u000a",
+            r"\u003d",
+            r"\b",
+            r"\f",
+            r"\e[32m",
+            r"\x1B[32m",
+            r"\u001B[32m",
+            r"\x1b[2K",
+            r"\u001b[0K",
+            "\u{1b}[0K",
+            "\u{1b}[2K",
+            "\u{1b}[38:5:1m",
+            "\u{1b}(B",
+            "%253D",
+            "Bearer",
+            "KEY",
+        ];
+
+        for (secret, replacement) in secrets {
+            for prefix in prefixes {
+                assert_eq!(
+                    redact_session_content(&format!("{prefix}{secret}")),
+                    format!("{prefix}{replacement}"),
+                    "failed to redact {secret} after prefix {prefix:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn redacts_hyphenated_vendor_keys_after_r5_bypass_prefixes() {
+        let openrouter = format!("sk-or-v1-{}", "a1".repeat(32));
+        let langfuse = "sk-lf-12345678-1234-1234-1234-123456789abc".to_string();
+        let prefixes = [
+            r"\x1B[32m",
+            r"\u001B[32m",
+            r"\x1b[2K",
+            r"\u001b[0K",
+            "Bearer",
+            "KEY",
+            r"\x1b[32m",
+            r"\u001b[32m",
+            r"\033[32m",
+            r"\v",
+            r"\a",
+            r"\u{1b}[32m",
+            r"\U0000000a",
+            "%1B%5B32m",
+            "\u{1b}[?25h",
+            "key-",
+            "desk-",
+        ];
+
+        for secret in [&openrouter, &langfuse] {
+            for prefix in prefixes {
+                let redacted = redact_session_content(&format!("{prefix}{secret}"));
+                assert!(
+                    !redacted.contains(secret),
+                    "failed to redact {secret} after prefix {prefix:?}: {redacted}"
+                );
+                assert!(redacted.contains("[OPENAI_KEY_REDACTED]"));
+            }
+        }
+    }
+
+    #[test]
+    fn redacts_short_segment_keys_after_glued_and_unrecognised_prefixes() {
+        let groups = "abc2def-ghi3jkm-np4qrst-uvw5xyz";
+        let secrets = [
+            format!("sk-helicone-{groups}"),
+            format!("sk-helicone-eu-{groups}"),
+            format!("sk-cp-{groups}"),
+            format!("sk-{groups}"),
+            "sk-123e4567-e89b-12d3-a456-426614174000".to_string(),
+            "sk-xy-123e4567-e89b-12d3-a456-426614174000".to_string(),
+            "sk-abcdef123456789-123456789abcdef".to_string(),
+            "sk-ab12cd34-ef56ab78-cd90ef12".to_string(),
+            "sk-test_ab12cd34-ef567890ab12".to_string(),
+            format!("sk-ab-{}", "a1".repeat(16)),
+        ];
+        let prefixes = [
+            "KEY",
+            "Bearer",
+            "x",
+            "K",
+            "key-",
+            r"\x1b[32m",
+            r"\x1B[32m",
+            r"\u001b[32m",
+            r"\u001B[32m",
+            r"\033[32m",
+            r"\x1b[2K",
+            r"\u001b[0K",
+            r"\u{1b}[32m",
+            "^[[32m",
+            "[32m",
+            "\u{1b}[?25h",
+            r"\v",
+            r"\a",
+            r"\U0000000a",
+            "%1B%5B32m",
+        ];
+
+        for secret in &secrets {
+            for prefix in prefixes {
+                let redacted = redact_session_content(&format!("{prefix}{secret}"));
+                assert!(
+                    !redacted.contains(secret),
+                    "failed to redact {secret} after {prefix:?}: {redacted}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn redacts_keys_when_the_match_starts_inside_a_glued_word() {
+        let groups = "abc2def-ghi3jkm-np4qrst-uvw5xyz";
+        let secrets = [
+            format!("sk-helicone-{groups}"),
+            format!("sk-{groups}"),
+            "sk-lf-123e4567-e89b-12d3-a456-426614174000".to_string(),
+            "sk-proj-123e4567-e89b-12d3-a456-426614174000".to_string(),
+            "sk-svcacct-123e4567-e89b-12d3-a456-426614174000".to_string(),
+        ];
+        for word in [
+            "task-booking-system-frontend",
+            "task-id-1",
+            "desk-my-notes_v2",
+            "task-a_b-c",
+        ] {
+            for secret in &secrets {
+                let input = format!("{word}{secret}");
+                let redacted = redact_session_content(&input);
+                assert!(
+                    !redacted.contains(secret),
+                    "glued key survived in {input}: {redacted}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn redacts_all_letter_helicone_shaped_suffixes() {
+        for secret in [
+            "sk-abcdefg-hijkmnp-qrstuvw-xyzabcd",
+            "sk-helicone-abcdefg-hijkmnp-qrstuvw-xyzabcd",
+        ] {
+            let input = format!("KEY{secret}");
+            assert!(!redact_session_content(&input).contains(secret));
+        }
+    }
+
+    #[test]
+    fn redacts_embedded_and_swallowed_sk_keys() {
+        let plain = format!("sk-{}", "b2".repeat(16));
+        let openrouter = format!("sk-or-v1-{}", "c3".repeat(32));
+        let langfuse = "sk-lf-87654321-4321-4321-4321-cba987654321";
+        for (input, secret) in [
+            (format!("desk-{plain}"), plain.as_str()),
+            (
+                format!("desk-booking-system-frontend_{plain}"),
+                plain.as_str(),
+            ),
+            (
+                format!("task-config-for-openrouter-{openrouter}"),
+                openrouter.as_str(),
+            ),
+            (format!("task-config-for-langfuse-{langfuse}"), langfuse),
+        ] {
+            let redacted = redact_session_content(&input);
+            assert!(
+                !redacted.contains(secret),
+                "embedded key survived in {input}: {redacted}"
+            );
+            assert!(redacted.contains("[OPENAI_KEY_REDACTED]"));
+        }
+    }
+
+    #[test]
+    fn ordinary_words_containing_sk_prefixes_remain_unchanged() {
+        for text in [
+            "desk-booking-system-frontend-v2",
+            "desk-booking-system-frontend-v3",
+            "task-booking-system-frontend-v2",
+            "risk-assessment-report-long-name",
+            "app-sk-translations-module-version-two",
+            "task-sk-ant-notes-v1",
+            "desk-booking-system-frontend_v2",
+            "task-or-bug-triage-list-2026",
+            "risk-or-reward-analysis-notes",
+            "desk-or-chair-allocation-plan",
+            "risk-lf-line-endings-cleanup-notes",
+            "task-internationalisation-notes-v2",
+            "risk-characterisation-summary-v2",
+            "desk-booking-reconfigurability-v2",
+            "task-for-desk-sk-rollout-plan-v2",
+        ] {
+            assert_eq!(redact_session_content(text), text);
+        }
+
+        for prefix in [r"\n", "%20", "\u{1b}[32m", "é"] {
+            for text in [
+                "desk-booking-system-frontend-v2",
+                "task-booking-system-frontend-v2",
+                "risk-assessment-report-long-name",
+            ] {
+                let input = format!("{prefix}{text}");
+                assert_eq!(redact_session_content(&input), input);
+            }
+        }
     }
 
     #[test]

@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::connector::{ConnectorStatus, ImportOptions, SessionConnector};
+use crate::connector::{ConnectorStatus, ImportOptions, ImportRecord, SessionConnector};
 use crate::model::{Message, MessageRole, Session, SessionMetadata};
 use anyhow::Result;
 use async_trait::async_trait;
@@ -84,6 +84,15 @@ impl SessionConnector for AiderConnector {
     }
 
     async fn import(&self, options: &ImportOptions) -> Result<Vec<Session>> {
+        self.import_recording(options, &mut ImportRecord::default())
+            .await
+    }
+
+    async fn import_recording(
+        &self,
+        options: &ImportOptions,
+        record: &mut ImportRecord,
+    ) -> Result<Vec<Session>> {
         let base_path = options
             .path
             .clone()
@@ -93,10 +102,15 @@ impl SessionConnector for AiderConnector {
         info!("Scanning for Aider sessions in: {}", base_path.display());
 
         let mut sessions = Vec::new();
-        let history_files = find_aider_history_files(&base_path, options.limit).await?;
+        let (history_files, walk_errors) =
+            find_aider_history_files(&base_path, options.limit).await?;
+        for path in &walk_errors {
+            record.report_skipped_source(path.clone());
+        }
 
         info!("Found {} Aider history files", history_files.len());
 
+        let mut parse_failures = 0_usize;
         for (idx, file_path) in history_files.iter().enumerate() {
             if idx > 0 && idx % 10 == 0 {
                 info!("Parsed {}/{} Aider sessions...", idx, history_files.len());
@@ -104,8 +118,22 @@ impl SessionConnector for AiderConnector {
 
             match self.parse_history_file(file_path).await {
                 Ok(session) => sessions.push(session),
-                Err(e) => warn!("Failed to parse {}: {}", file_path.display(), e),
+                Err(e) => {
+                    parse_failures += 1;
+                    record.report_skipped_source(file_path.clone());
+                    debug!("Failed to parse {}: {}", file_path.display(), e);
+                }
             }
+        }
+
+        if parse_failures > 0 {
+            warn!("Skipped {parse_failures} unreadable Aider session file(s)");
+        }
+        if !walk_errors.is_empty() {
+            warn!(
+                "Skipped {} unreadable Aider session path(s)",
+                walk_errors.len()
+            );
         }
 
         info!("Successfully imported {} Aider sessions", sessions.len());
@@ -341,41 +369,66 @@ fn parse_chat_history(content: &str) -> Result<Vec<AiderMessage>> {
     Ok(messages)
 }
 
-/// Find all `.aider.chat.history.md` files in a directory tree
+/// Find all `.aider.chat.history.md` files in a directory tree.
+///
+/// Returns `(history files, walk error paths)`: a directory the walk cannot
+/// descend into is reported alongside the files so the caller can surface it
+/// as a skipped source rather than silently dropping it.
 async fn find_aider_history_files(
     base_path: &std::path::Path,
     limit: Option<usize>,
-) -> Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    let mut dirs_to_visit = vec![base_path.to_path_buf()];
-
-    while let Some(current_dir) = dirs_to_visit.pop() {
-        let mut entries = match tokio::fs::read_dir(&current_dir).await {
-            Ok(entries) => entries,
-            Err(_) => continue, // Skip directories we can't read
-        };
-
-        while let Some(entry) = entries.next_entry().await? {
-            let path = entry.path();
-
-            if path.is_dir() {
-                dirs_to_visit.push(path);
-            } else if path
-                .file_name()
-                .is_some_and(|name| name == ".aider.chat.history.md")
-            {
-                files.push(path);
-            }
-
-            if let Some(max) = limit
-                && files.len() >= max
-            {
-                return Ok(files);
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let base_path = base_path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut files = Vec::new();
+        let mut walk_errors = Vec::new();
+        for entry in walkdir::WalkDir::new(base_path)
+            .max_depth(MAX_IMPORT_DEPTH)
+            .follow_links(false)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_entry(|entry| !is_ignored_import_directory(entry))
+        {
+            match entry {
+                Ok(entry) => {
+                    if entry.file_type().is_file() && entry.file_name() == ".aider.chat.history.md"
+                    {
+                        files.push(entry.into_path());
+                        if files.len() >= MAX_IMPORT_HITS {
+                            break;
+                        }
+                    }
+                }
+                Err(error) => {
+                    if let Some(path) = error.path() {
+                        walk_errors.push(path.to_path_buf());
+                    }
+                }
             }
         }
-    }
+        files.sort();
+        if let Some(limit) = limit {
+            files.truncate(limit);
+        }
+        (files, walk_errors)
+    })
+    .await
+    .map_err(Into::into)
+}
 
-    Ok(files)
+/// How deep to descend when importing from a project tree.
+const MAX_IMPORT_DEPTH: usize = 8;
+
+/// A safety cap for an unbounded import request.
+const MAX_IMPORT_HITS: usize = 1_024;
+
+fn is_ignored_import_directory(entry: &walkdir::DirEntry) -> bool {
+    entry.depth() > 0
+        && entry.file_type().is_dir()
+        && matches!(
+            entry.file_name().to_str(),
+            Some(".git" | ".hg" | ".svn" | "node_modules" | "target" | ".venv" | "venv")
+        )
 }
 
 /// How deep to descend when estimating. Aider history lives in project roots,
@@ -528,6 +581,54 @@ mod tests {
             0,
             "a file below the depth cap must not be counted"
         );
+    }
+
+    #[tokio::test]
+    async fn import_walk_is_bounded_and_skips_build_trees() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let visible = dir.path().join("project/.aider.chat.history.md");
+        let ignored = dir
+            .path()
+            .join("project/target/dependency/.aider.chat.history.md");
+        let mut too_deep = dir.path().to_path_buf();
+        for i in 0..(MAX_IMPORT_DEPTH + 2) {
+            too_deep = too_deep.join(format!("d{i}"));
+        }
+        let too_deep = too_deep.join(".aider.chat.history.md");
+
+        std::fs::create_dir_all(visible.parent().expect("visible parent"))
+            .expect("create visible parent");
+        std::fs::create_dir_all(ignored.parent().expect("ignored parent"))
+            .expect("create ignored parent");
+        std::fs::create_dir_all(too_deep.parent().expect("deep parent"))
+            .expect("create deep parent");
+        std::fs::write(&visible, "#### visible\n\n> answer\n").expect("write visible");
+        std::fs::write(&ignored, "#### ignored\n\n> answer\n").expect("write ignored");
+        std::fs::write(&too_deep, "#### deep\n\n> answer\n").expect("write deep");
+
+        let (files, walk_errors) = find_aider_history_files(dir.path(), None)
+            .await
+            .expect("walk succeeds");
+        assert_eq!(files, vec![visible]);
+        assert!(walk_errors.is_empty());
+    }
+
+    #[tokio::test]
+    async fn import_walk_returns_a_stable_sorted_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for name in ["zeta", "alpha", "middle"] {
+            let path = dir.path().join(name).join(".aider.chat.history.md");
+            std::fs::create_dir_all(path.parent().expect("history parent"))
+                .expect("create history parent");
+            std::fs::write(path, "#### question\n\n> answer\n").expect("write history");
+        }
+
+        let (files, walk_errors) = find_aider_history_files(dir.path(), Some(2))
+            .await
+            .expect("walk succeeds");
+        assert_eq!(files.len(), 2);
+        assert!(files[0] < files[1]);
+        assert!(walk_errors.is_empty());
     }
 
     /// The Aider connector may only scan a directory inside HOME

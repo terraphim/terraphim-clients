@@ -9,6 +9,7 @@ Intelligent hybrid grep with RLM (Retrieval-Language Model) fallback and knowled
 ## Features
 
 - **Hybrid Search**: Local code search combined with KG concept lookup
+- **Questions**: A question that matches nothing as a phrase returns the passages that rank best for its words
 - **Synonym Retrieval**: An exact KG term searches every alias of the same normalized concept
 - **KG-Aware Boosting**: Chunks matching thesaurus concepts rank higher than generic matches
 - **Sufficiency Judging**: Heuristic-based decision on whether results are sufficient or need LLM synthesis
@@ -124,16 +125,104 @@ terraphim-grep "struct Config" --paths src/ crates/
 terraphim-grep "tgp" --files --paths ~/.config/opencode
 ```
 
-`--files` answers "where is the file called ...": it ranks file names with the
-same fuzzy matcher and walker as content search, prints one absolute path per
+`--files` answers "where is the file called ...": it ranks file names with a
+fuzzy matcher over the same files as content search, prints one absolute path per
 line (or `--json` objects with `path` and `score`), respects `--paths`, and
-exits 1 when nothing matches. It needs no thesaurus, role, or LLM.
+exits 1 when nothing matches. It needs no thesaurus, role, or LLM. Results order
+by match score, then by path; uncommitted changes and recent commits do not move
+a file up. A pattern can still select files by git status, for example
+`git:modified note`. Only such a pattern reads the git status.
+
+#### Order and completeness of the results
+
+The same query over the same files gives the same chunks. Chunks order by
+relevance score, and equal scores by path and then by line. For a query that is
+one identifier with letters and digits, such as `ZX9`, the revision number that
+follows it on the line comes before the path, highest first. Modification times
+and the git state play no part, and a search does not read the git status of the
+repository around the search folder.
+
+One file may return as many matches as `-n` allows. When `-n` leaves matching
+lines out, the search says so. Text output prints one line on stderr, and stdout
+does not change:
+
+```text
+50 of 1174 matching lines shown. Use -n to see more.
+```
+
+`--json` output has four keys for this, next to `chunks`:
+
+| Key | Meaning |
+|-----|---------|
+| `matched_by` | `"phrase"`, or `"question"` if the chunks are ranked passages (see below). Always present. |
+| `truncated` | `true` if matching lines, or ranked passages, were left out. Always present. |
+| `matches_found` | The number of matching lines found for a phrase, or of ranked passages for a question. |
+| `matches_found_is_lower_bound` | `true` if the search stopped before it had counted them all. The text line then says `50 of at least 14548`. |
+
+`--folder` searches have their own format and report a cut with `partial`.
+
+With `-C`, matches whose context covers exactly the same lines share one chunk,
+so there can be fewer chunks than matching lines although nothing was left out.
+
+In the library, `TerraphimGrep::search_with_truncation` returns the same
+information as a `SearchTruncation` next to the `GrepResult`.
+
+#### Questions
+
+```bash
+terraphim-grep "Why does the watcher drop events?"            # ranked passages
+terraphim-grep "Why does the watcher drop events?" --answer   # the model reads them
+terraphim-grep "Why does the watcher drop events?" --exact    # the phrase only
+```
+
+A query is searched as one phrase first. It is read as a question only when no
+line matches the phrase, it has three or more words, and at least two different
+words are worth searching for ("why", "the" and the like are not). File filters
+such as `*.md`, `src/` or `type:rust` apply as usual and do not count as words.
+
+The same files are then cut into passages of 40 lines and ranked for the words of
+the question. The best passages are returned in file order, up to about 8,000
+tokens, or 32,000 with `--answer` or `--force-rlm`. `-n` also limits their number
+and keeps the best ones; its default is 50, so raise it to give the model more
+short passages. With `--answer` or `--force-rlm` the passages go to the model
+complete, however few there are.
+
+Text output says so on stderr:
+
+```text
+No exact match. Showing 14 of 210 passages ranked for the words of the question. Use --exact to turn this off.
+```
+
+`-C` has no effect on passages. In the library,
+`TerraphimGrep::search_phrase_or_question` does the same. `TerraphimGrep::search`
+matches phrases only.
 
 > **LLM synthesis is opt-in.** A plain query always returns retrieved chunks at grep
 > speed; the LLM is only called when you pass `--answer` or `--force-rlm`. Having
 > `OPENROUTER_API_KEY` in the environment is not, on its own, a request for synthesis
 > (terraphim/terraphim-clients#81). Use `--search-only` (alias `--no-rlm`) to also skip
 > building the LLM client.
+
+#### Updating, and searching for "update"
+
+```bash
+terraphim-grep --check-update   # report whether a newer version exists
+terraphim-grep --self-update    # install it
+```
+
+The bare forms `terraphim-grep update`, `terraphim-grep check-update` and
+`terraphim-grep help` still work. Each word is a command only when it is the sole
+argument. With any other argument it is a search query:
+
+```bash
+terraphim-grep update --search-only --paths src/
+terraphim-grep -n 5 check-update
+terraphim-grep -- update        # search for the word on its own
+```
+
+`--self-update` and `--check-update` take no query and no search flag. As with
+any query, a word placed directly after `--paths src/` is read as another path,
+so put the query before `--paths`, or after another flag or `--`.
 
 #### Pointing the RLM at `terraphim-llm-proxy`
 
@@ -190,7 +279,7 @@ user role configuration, and `--thesaurus <path>` takes precedence over both.
 
 | Code | Meaning |
 |---|---|
-| `0` | At least one chunk matched, or `--answer` produced an answer |
+| `0` | At least one chunk matched or passage ranked, or `--answer` produced an answer |
 | `1` | The query matched nothing (including a `--haystack` that excluded every match) |
 | `2` | Usage or IO error |
 
@@ -261,6 +350,8 @@ Query
   └── Insufficient ──→ Return retrieved chunks (RlmInsufficient)
 ```
 
+Passages ranked for a question do not go through the `SufficiencyJudge`.
+
 ## Key Types
 
 - **`TerraphimGrep`** — Main entry point combining search, sufficiency judging, and optional LLM
@@ -268,6 +359,8 @@ Query
 - **`SufficiencyJudge`** — Heuristic thresholds for deciding if results need LLM synthesis
 - **`GrepOptions`** — Query configuration (haystack, context lines, max results, force RLM)
 - **`GrepResult`** — Search output with chunks, optional answer, concepts, and stats
+- **`SearchTruncation`** — Whether matching lines were left out, and how many were found
+- **`SearchOutcome`** — A `GrepResult` with its `SearchTruncation` and `MatchedBy` (phrase or question)
 
 ## Testing
 

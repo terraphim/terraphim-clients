@@ -25,7 +25,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use super::{ConnectorStatus, ImportOptions, SessionConnector};
+use super::{ConnectorStatus, ImportOptions, ImportRecord, SessionConnector};
 use crate::model::{ContentBlock, Message, MessageRole, Session, SessionMetadata};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -64,9 +64,13 @@ impl SessionConnector for CursorConnector {
                     .is_some_and(|name| name == "state.vscdb")
             })
             .count();
-        ConnectorStatus::Available {
-            path,
-            sessions_estimate: Some(count),
+        if count == 0 {
+            ConnectorStatus::NotFound
+        } else {
+            ConnectorStatus::Available {
+                path,
+                sessions_estimate: Some(count),
+            }
         }
     }
 
@@ -100,6 +104,15 @@ impl SessionConnector for CursorConnector {
     }
 
     async fn import(&self, options: &ImportOptions) -> Result<Vec<Session>> {
+        self.import_recording(options, &mut ImportRecord::default())
+            .await
+    }
+
+    async fn import_recording(
+        &self,
+        options: &ImportOptions,
+        record: &mut ImportRecord,
+    ) -> Result<Vec<Session>> {
         let base_path = options
             .path
             .clone()
@@ -108,46 +121,91 @@ impl SessionConnector for CursorConnector {
 
         info!("Importing Cursor sessions from: {}", base_path.display());
 
-        // Collect all state.vscdb paths upfront (sync, lightweight)
-        let db_files: Vec<PathBuf> = walkdir::WalkDir::new(&base_path)
-            .max_depth(4)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| {
-                e.path()
-                    .file_name()
-                    .is_some_and(|name| name == "state.vscdb")
-            })
-            .map(|e| e.path().to_path_buf())
-            .collect();
+        // Collect all state.vscdb paths upfront (sync, lightweight); a
+        // directory that cannot be walked is a skipped source.
+        let mut db_files: Vec<PathBuf> = Vec::new();
+        let mut walk_errors = 0_usize;
+        for entry in walkdir::WalkDir::new(&base_path).max_depth(4).into_iter() {
+            match entry {
+                Ok(entry) => {
+                    if entry
+                        .path()
+                        .file_name()
+                        .is_some_and(|name| name == "state.vscdb")
+                    {
+                        db_files.push(entry.into_path());
+                    }
+                }
+                Err(error) => {
+                    walk_errors += 1;
+                    if let Some(path) = error.path() {
+                        record.report_skipped_source(path.to_path_buf());
+                    }
+                    debug!("Failed to walk {}: {}", base_path.display(), error);
+                }
+            }
+        }
+        if walk_errors > 0 {
+            warn!("Skipped {walk_errors} unreadable Cursor data path(s)");
+        }
 
         info!("Found {} Cursor databases", db_files.len());
 
         let limit = options.limit;
 
         // rusqlite is synchronous — offload to a blocking thread
-        let sessions = tokio::task::spawn_blocking(move || {
-            let mut all = Vec::new();
-            let mut seen_ids = HashSet::new();
+        let (sessions, failed_paths, transient_failures) =
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                let mut all = Vec::new();
+                let mut seen_ids = HashSet::new();
+                let mut failed_paths = Vec::new();
+                let mut transient_failures = 0_usize;
 
-            for db_path in db_files {
-                match parse_database(&db_path, &mut seen_ids) {
-                    Ok(mut db_sessions) => all.append(&mut db_sessions),
-                    Err(e) => warn!("Failed to parse {}: {}", db_path.display(), e),
+                for db_path in db_files {
+                    match parse_database(&db_path, &mut seen_ids) {
+                        Ok(mut db_sessions) => all.append(&mut db_sessions),
+                        Err(error) if is_transient_database_error(&error) => {
+                            transient_failures += 1;
+                            warn!(
+                                "Transient failure reading Cursor database {}: {error}",
+                                db_path.display()
+                            );
+                        }
+                        Err(e) => {
+                            failed_paths.push(db_path.clone());
+                            warn!(
+                                "Skipped unreadable Cursor database {}: {e}",
+                                db_path.display()
+                            );
+                        }
+                    }
+
+                    if let Some(max) = limit
+                        && all.len() >= max
+                    {
+                        all.truncate(max);
+                        break;
+                    }
                 }
 
-                if let Some(max) = limit
-                    && all.len() >= max
-                {
-                    all.truncate(max);
-                    break;
+                if !failed_paths.is_empty() {
+                    warn!(
+                        "Skipped {} unreadable Cursor database(s)",
+                        failed_paths.len()
+                    );
                 }
-            }
 
-            info!("Imported {} Cursor sessions", all.len());
-            all
-        })
-        .await?;
+                info!("Imported {} Cursor sessions", all.len());
+                Ok((all, failed_paths, transient_failures))
+            })
+            .await??;
+
+        for path in failed_paths {
+            record.report_skipped_source(path);
+        }
+        if transient_failures > 0 {
+            record.report_transient_failure();
+        }
 
         Ok(sessions)
     }
@@ -172,6 +230,22 @@ fn parse_database(db_path: &Path, seen_ids: &mut HashSet<String>) -> Result<Vec<
     sessions.extend(parse_legacy_format(&conn, db_path, seen_ids)?);
 
     Ok(sessions)
+}
+
+fn is_transient_database_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error_code)
+            .is_some_and(|code| {
+                matches!(
+                    code,
+                    rusqlite::ErrorCode::DatabaseBusy
+                        | rusqlite::ErrorCode::DatabaseLocked
+                        | rusqlite::ErrorCode::FileLockingProtocolFailed
+                )
+            })
+    })
 }
 
 /// Parse schema v2 — `cursorDiskKV` table, `composerData:<id>` keys.

@@ -5,10 +5,152 @@
 
 use crate::connector::{ConnectorRegistry, ConnectorStatus, ImportOptions};
 use crate::model::{FileAccess, Session, SessionId};
+use crate::{SessionCacheOutcome, SessionCachePolicy};
 use anyhow::Result;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::RwLock;
+
+/// Return whether every whitespace-delimited query term occurs in a searchable
+/// session field. Matching is case-insensitive and scans complete message
+/// content, including text beyond the bounded BM25 document body.
+pub(crate) fn session_matches_query(session: &Session, query: &str) -> bool {
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .map(|term| term.to_lowercase())
+        .collect();
+    if terms.is_empty() {
+        return false;
+    }
+
+    let haystack = session_searchable_text(session, true);
+    terms.iter().all(|term| haystack.contains(term))
+}
+
+fn session_searchable_text(session: &Session, include_identity_fields: bool) -> String {
+    let mut fields = Vec::new();
+    if include_identity_fields {
+        fields.push(session.id.as_str());
+        fields.push(session.external_id.as_str());
+        fields.push(session.source.as_str());
+    }
+    if let Some(title) = session.title.as_deref() {
+        fields.push(title);
+    }
+    if include_identity_fields {
+        if let Some(path) = session.metadata.project_path.as_deref() {
+            fields.push(path);
+        }
+        if let Some(model) = session.metadata.model.as_deref() {
+            fields.push(model);
+        }
+    }
+    fields.extend(session.metadata.tags.iter().map(String::as_str));
+    fields.extend(
+        session
+            .messages
+            .iter()
+            .map(|message| message.content.as_str()),
+    );
+
+    fields.join("\n").to_lowercase()
+}
+
+const QUERY_STOP_WORDS: &[&str] = &[
+    "a", "an", "the", "and", "or", "do", "does", "i", "is", "in", "on", "of", "to", "for", "how",
+    "what", "when", "where", "why", "with", "my", "me", "it", "this", "that", "be", "can", "are",
+    "you", "not", "was", "were", "have", "has", "had", "from", "we", "us", "our", "your", "they",
+    "them", "their", "he", "she", "his", "her", "there", "here", "been", "being", "will", "would",
+    "should", "could", "did", "but", "if", "so", "as", "at", "by", "about", "into", "than", "then",
+    "also", "just", "any", "all", "some", "no", "yes", "sure",
+];
+
+pub(crate) fn significant_query_terms(query: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    for raw_term in query.split_whitespace() {
+        let term = raw_term
+            .trim_matches(|character: char| !character.is_alphanumeric())
+            .to_lowercase();
+        if term.chars().count() < 3 || QUERY_STOP_WORDS.contains(&term.as_str()) {
+            continue;
+        }
+        if !terms.contains(&term) {
+            terms.push(term);
+        }
+    }
+    terms
+}
+
+pub(crate) fn session_significant_term_match_count(session: &Session, terms: &[String]) -> usize {
+    if terms.is_empty() {
+        return 0;
+    }
+
+    let haystack = session_searchable_text(session, false);
+    terms
+        .iter()
+        .filter(|term| {
+            haystack.match_indices(term.as_str()).any(|(index, _)| {
+                index == 0
+                    || haystack[..index]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|character| !character.is_alphanumeric())
+            })
+        })
+        .count()
+}
+
+pub(crate) fn fallback_session_match_counts(
+    sessions: &[Session],
+    query: &str,
+) -> HashMap<String, usize> {
+    let terms = significant_query_terms(query);
+    let minimum_matches = terms.len().div_ceil(2).max(1);
+    sessions
+        .iter()
+        .filter_map(|session| {
+            let count = session_significant_term_match_count(session, &terms);
+            (count >= minimum_matches).then_some((session.id.clone(), count))
+        })
+        .collect()
+}
+
+#[cfg(not(feature = "search-index"))]
+fn search_sessions_without_index(sessions: Vec<Session>, query: &str) -> Vec<Session> {
+    let mut matching: Vec<Session> = sessions
+        .iter()
+        .filter(|session| session_matches_query(session, query))
+        .cloned()
+        .collect();
+    if matching.is_empty() {
+        let counts = fallback_session_match_counts(&sessions, query);
+        let mut decorated: Vec<(Session, usize)> = sessions
+            .into_iter()
+            .filter_map(|session| {
+                counts
+                    .get(session.id.as_str())
+                    .copied()
+                    .map(|count| (session, count))
+            })
+            .collect();
+        decorated.sort_by(|(a, a_count), (b, b_count)| {
+            b_count
+                .cmp(a_count)
+                .then_with(|| b.started_at.cmp(&a.started_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        matching = decorated.into_iter().map(|(session, _)| session).collect();
+    } else {
+        matching.sort_by(|a, b| {
+            b.started_at
+                .cmp(&a.started_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+    matching
+}
 
 /// Session service for unified session management
 pub struct SessionService {
@@ -167,11 +309,21 @@ impl SessionService {
         }
 
         let cache = self.cache.read().await;
-        cache.values().cloned().collect()
+        let mut sessions: Vec<_> = cache.values().cloned().collect();
+        sessions.sort_by(|a, b| {
+            b.started_at
+                .cmp(&a.started_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        sessions
     }
 
     /// Get a session by ID
     pub async fn get_session(&self, id: &SessionId) -> Option<Session> {
+        if let Err(e) = self.maybe_auto_import().await {
+            tracing::warn!("Auto-import check failed: {}", e);
+        }
+
         let cache = self.cache.read().await;
         cache.get(id).cloned()
     }
@@ -215,28 +367,7 @@ impl SessionService {
 
         #[cfg(not(feature = "search-index"))]
         {
-            let query_lower = query.to_lowercase();
-            sessions
-                .into_iter()
-                .filter(|session| {
-                    if let Some(title) = &session.title
-                        && title.to_lowercase().contains(&query_lower)
-                    {
-                        return true;
-                    }
-                    if let Some(path) = &session.metadata.project_path
-                        && path.to_lowercase().contains(&query_lower)
-                    {
-                        return true;
-                    }
-                    for msg in &session.messages {
-                        if msg.content.to_lowercase().contains(&query_lower) {
-                            return true;
-                        }
-                    }
-                    false
-                })
-                .collect()
+            search_sessions_without_index(sessions, query)
         }
     }
 
@@ -263,28 +394,7 @@ impl SessionService {
         #[cfg(not(feature = "search-index"))]
         {
             let _ = thesaurus;
-            let query_lower = query.to_lowercase();
-            sessions
-                .into_iter()
-                .filter(|session| {
-                    if let Some(title) = &session.title
-                        && title.to_lowercase().contains(&query_lower)
-                    {
-                        return true;
-                    }
-                    if let Some(path) = &session.metadata.project_path
-                        && path.to_lowercase().contains(&query_lower)
-                    {
-                        return true;
-                    }
-                    for msg in &session.messages {
-                        if msg.content.to_lowercase().contains(&query_lower) {
-                            return true;
-                        }
-                    }
-                    false
-                })
-                .collect()
+            search_sessions_without_index(sessions, query)
         }
     }
 
@@ -322,6 +432,111 @@ impl SessionService {
         for session in sessions {
             cache.insert(session.id.clone(), session);
         }
+    }
+
+    /// Load a valid persistent cache or rebuild it from the detected connectors.
+    ///
+    /// Cache read and write failures are non-fatal: the service logs one concise
+    /// warning for the failed operation and continues with in-memory sessions.
+    pub async fn load_or_import_persistent(
+        &self,
+        cache_path: &Path,
+        policy: SessionCachePolicy,
+    ) -> Result<SessionCacheOutcome> {
+        let fingerprint =
+            (!policy.no_cache).then(|| crate::cache::source_fingerprint(&self.registry));
+        if let Some(fingerprint) = fingerprint.as_deref()
+            && !policy.refresh
+        {
+            match crate::cache::read_cache(cache_path, fingerprint) {
+                crate::cache::CacheRead::Hit {
+                    sessions,
+                    skipped_sources,
+                } => {
+                    if skipped_sources > 0 {
+                        tracing::warn!(
+                            "Serving cached sessions; {skipped_sources} source file(s) \
+                             could not be read when the cache was written"
+                        );
+                    }
+                    self.replace_sessions(sessions).await;
+                    self.mark_auto_import_attempted().await;
+                    return Ok(SessionCacheOutcome::Hit);
+                }
+                crate::cache::CacheRead::Miss(Some(reason)) => {
+                    tracing::warn!("Session cache is unusable ({reason}); rebuilding");
+                }
+                crate::cache::CacheRead::Miss(None) => {}
+            }
+        }
+
+        let import = self
+            .registry
+            .import_all_with_status(&ImportOptions::new())
+            .await?;
+        // Redact once so the in-memory sessions a cold run serves are exactly
+        // what a warm run would return from the persisted cache (connectors
+        // that do not redact themselves still get consistent output).
+        let sessions = match crate::cache::redacted_for_persistence(&import.sessions) {
+            Ok(sessions) => Some(sessions),
+            Err(error) => {
+                tracing::warn!("Could not redact sessions for persistence: {error}");
+                None
+            }
+        };
+        self.replace_sessions(sessions.clone().unwrap_or(import.sessions))
+            .await;
+        self.mark_auto_import_attempted().await;
+
+        if policy.no_cache {
+            return Ok(SessionCacheOutcome::Bypassed);
+        }
+
+        // A connector that failed outright may have hit a transient condition
+        // (a locked database, a missing store); its absence must never be
+        // persisted. Skipped source files are cached alongside their metadata
+        // instead, so an unchanged corrupt file still hits while a change or a
+        // readability fix retries the import.
+        let Some(sessions) = sessions else {
+            tracing::warn!("Session redaction failed; persistent cache was not updated");
+            return Ok(SessionCacheOutcome::Rebuilt);
+        };
+        if import.failed_connectors > 0 {
+            tracing::warn!(
+                "{} connector(s) failed to import; persistent cache was not updated",
+                import.failed_connectors
+            );
+            return Ok(SessionCacheOutcome::Rebuilt);
+        }
+        if import.record.had_transient_failure() {
+            tracing::warn!(
+                "A transient source failure produced a partial import; persistent cache was not updated"
+            );
+            return Ok(SessionCacheOutcome::Rebuilt);
+        }
+
+        let fingerprint = fingerprint.expect("cache fingerprint exists when caching is enabled");
+        if let Err(error) = crate::cache::write_cache(
+            cache_path,
+            &fingerprint,
+            &sessions,
+            import.record.skipped_sources(),
+        ) {
+            tracing::warn!("Could not persist session cache: {error}");
+        }
+        Ok(SessionCacheOutcome::Rebuilt)
+    }
+
+    async fn replace_sessions(&self, sessions: Vec<Session>) {
+        let mut cache = self.cache.write().await;
+        cache.clear();
+        for session in sessions {
+            cache.insert(session.id.clone(), session);
+        }
+    }
+
+    async fn mark_auto_import_attempted(&self) {
+        *self.auto_import_attempted.write().await = true;
     }
 
     /// Get summary statistics
@@ -709,6 +924,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_sessions_has_deterministic_timestamp_and_id_order() {
+        let service = SessionService::new();
+        let mut older_b = make_test_session("b", "test", vec![]);
+        older_b.started_at = "2026-01-01T00:00:00Z".parse().ok();
+        let mut newer = make_test_session("newer", "test", vec![]);
+        newer.started_at = "2026-01-02T00:00:00Z".parse().ok();
+        let mut older_a = make_test_session("a", "test", vec![]);
+        older_a.started_at = older_b.started_at;
+
+        service.load_sessions(vec![older_b, newer, older_a]).await;
+
+        let ids: Vec<_> = service
+            .list_sessions()
+            .await
+            .into_iter()
+            .map(|session| session.id)
+            .collect();
+        assert_eq!(ids, ["newer", "a", "b"]);
+    }
+
+    #[tokio::test]
     async fn test_get_session_by_id() {
         let service = SessionService::new();
         let sessions = vec![make_test_session("s1", "test", vec![])];
@@ -720,6 +956,43 @@ mod tests {
 
         let not_found = service.get_session(&"nonexistent".to_string()).await;
         assert!(not_found.is_none());
+    }
+
+    #[tokio::test]
+    async fn list_and_search_ids_round_trip_through_get_session() {
+        use crate::model::{Message, MessageRole};
+
+        let service = SessionService::new();
+        service
+            .load_sessions(vec![
+                make_test_session(
+                    "listed-id",
+                    "test",
+                    vec![Message::text(0, MessageRole::User, "ordinary content")],
+                ),
+                make_test_session(
+                    "searched-id",
+                    "test",
+                    vec![Message::text(0, MessageRole::User, "smithery content")],
+                ),
+            ])
+            .await;
+
+        for listed in service.list_sessions().await {
+            let expanded = service.get_session(&listed.id).await;
+            assert_eq!(
+                expanded.as_ref().map(|session| &session.id),
+                Some(&listed.id)
+            );
+        }
+
+        for result in service.search("smithery").await {
+            let expanded = service.get_session(&result.id).await;
+            assert_eq!(
+                expanded.as_ref().map(|session| &session.id),
+                Some(&result.id)
+            );
+        }
     }
 
     #[tokio::test]
@@ -803,18 +1076,7 @@ mod tests {
         service.load_sessions(sessions).await;
 
         let results = service.search("xyzzy-zyzzyva-plugh").await;
-        #[cfg(feature = "search-index")]
-        {
-            // BM25 may return low-scoring results; verify top result is irrelevant
-            if !results.is_empty() {
-                // The top result should not be a strong match
-                assert!(results.iter().all(|r| r.id == "s1"));
-            }
-        }
-        #[cfg(not(feature = "search-index"))]
-        {
-            assert!(results.is_empty());
-        }
+        assert!(results.is_empty());
     }
 
     #[tokio::test]

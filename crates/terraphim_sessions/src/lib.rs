@@ -33,6 +33,7 @@
 // exceptions - see the `no_new_unsafe_sites` guard.
 #![forbid(unsafe_code)]
 
+mod cache;
 pub mod connector;
 pub mod git_export;
 pub mod model;
@@ -57,7 +58,10 @@ pub mod search;
 pub mod search_tests_support;
 
 // Re-exports for convenience
-pub use connector::{ConnectorRegistry, ConnectorStatus, ImportOptions, SessionConnector};
+pub use cache::{SESSION_CACHE_SCHEMA_VERSION, SessionCacheOutcome, SessionCachePolicy};
+pub use connector::{
+    ConnectorRegistry, ConnectorStatus, ImportOptions, ImportRecord, SessionConnector,
+};
 pub use model::{
     ContentBlock, FileAccess, FileOperation, Message, MessageRole, Session, SessionMetadata,
 };

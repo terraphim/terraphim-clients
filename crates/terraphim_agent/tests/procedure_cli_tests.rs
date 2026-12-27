@@ -49,6 +49,61 @@ macro_rules! require_binary {
     };
 }
 
+#[cfg(feature = "repl-sessions")]
+fn write_claude_bash_transcript(
+    home: &std::path::Path,
+    session_id: &str,
+    commands: &[(&str, bool)],
+) {
+    let project = home.join(".claude/projects/synthetic");
+    std::fs::create_dir_all(&project).expect("create Claude project directory");
+    let mut lines = Vec::new();
+    for (index, (command, is_error)) in commands.iter().enumerate() {
+        let tool_use_id = format!("toolu_{index}");
+        lines.push(
+            serde_json::to_string(&serde_json::json!({
+                "type": "assistant",
+                "uuid": format!("assistant-{index}"),
+                "sessionId": session_id,
+                "timestamp": format!("2026-01-01T00:00:{:02}Z", index * 2),
+                "message": {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": tool_use_id,
+                        "name": "Bash",
+                        "input": {"command": command},
+                    }],
+                },
+            }))
+            .expect("serialise assistant transcript line"),
+        );
+        lines.push(
+            serde_json::to_string(&serde_json::json!({
+                "type": "user",
+                "uuid": format!("result-{index}"),
+                "sessionId": session_id,
+                "timestamp": format!("2026-01-01T00:00:{:02}Z", index * 2 + 1),
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": tool_use_id,
+                        "content": if *is_error { "FAILED" } else { "ok" },
+                        "is_error": is_error,
+                    }],
+                },
+            }))
+            .expect("serialise tool result transcript line"),
+        );
+    }
+    std::fs::write(
+        project.join(format!("{session_id}.jsonl")),
+        format!("{}\n", lines.join("\n")),
+    )
+    .expect("write Claude transcript");
+}
+
 #[test]
 fn procedure_list_empty() {
     let binary = require_binary!();
@@ -406,7 +461,7 @@ fn procedure_disable_prevents_replay() {
 }
 
 /// Test that `learn procedure from-session <id>` extracts non-trivial successful Bash
-/// commands from a session JSON cache and creates a procedure.
+/// commands from an imported Claude transcript and creates a procedure.
 ///
 /// This test satisfies AC from terraphim-ai#2350:
 /// - from-session creates a procedure from session history
@@ -419,77 +474,36 @@ fn procedure_from_session_extracts_non_trivial_commands() {
     let binary = require_binary!();
     let tmp = tempfile::tempdir().expect("create temp dir");
     let home = tmp.path().to_string_lossy().to_string();
-
-    // Write a session JSON to the cache path that get_session_cache_path() resolves to.
-    // dirs::cache_dir() is platform-dependent (dirs-5.0.1): Linux honours
-    // $XDG_CACHE_HOME, macOS uses $HOME/Library/Caches and ignores XDG. Mirror
-    // both under the hermetic HOME so the fixture lands wherever the binary
-    // looks (platform-mirrored fixture rule from the parity design doc).
-    let home_path = tmp.path().join("home");
-    let cache_variants = [
-        tmp.path().join("xdg-cache").join("terraphim-agent"),
-        home_path.join(".cache").join("terraphim-agent"),
-        home_path
-            .join("Library")
-            .join("Caches")
-            .join("terraphim-agent"),
-        tmp.path()
-            .join("Library")
-            .join("Caches")
-            .join("terraphim-agent"),
-    ];
-    let cache_dir = cache_variants[0].clone();
-    for dir in &cache_variants {
-        std::fs::create_dir_all(dir).expect("create cache dir variants");
-    }
+    let cache_dir = tmp.path().join("session-cache");
 
     // Session with 4 Bash blocks:
     //   tu1: cargo build --release  (exit 0, keep)
     //   tu2: cd /tmp                (exit 0, trivial → filter)
     //   tu3: cargo test --lib       (exit 1, failed → filter)
     //   tu4: cargo clippy           (exit 0, keep)
-    let session_json = r#"[
-      {
-        "id": "test-session-2350",
-        "source": "test",
-        "external_id": "test-session-2350",
-        "title": "Test session for #2350",
-        "source_path": "/dev/null",
-        "started_at": null,
-        "ended_at": null,
-        "messages": [
-          {"idx": 0, "role": "assistant", "content": "cmd",
-           "blocks": [{"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"cargo build --release"}}]},
-          {"idx": 1, "role": "tool", "content": "ok",
-           "blocks": [{"type":"tool_result","tool_use_id":"tu1","content":"Compiled","exit_code":0}]},
-          {"idx": 2, "role": "assistant", "content": "cmd",
-           "blocks": [{"type":"tool_use","id":"tu2","name":"Bash","input":{"command":"cd /tmp"}}]},
-          {"idx": 3, "role": "tool", "content": "ok",
-           "blocks": [{"type":"tool_result","tool_use_id":"tu2","content":"","exit_code":0}]},
-          {"idx": 4, "role": "assistant", "content": "cmd",
-           "blocks": [{"type":"tool_use","id":"tu3","name":"Bash","input":{"command":"cargo test --lib"}}]},
-          {"idx": 5, "role": "tool", "content": "fail",
-           "blocks": [{"type":"tool_result","tool_use_id":"tu3","content":"FAILED","exit_code":1}]},
-          {"idx": 6, "role": "assistant", "content": "cmd",
-           "blocks": [{"type":"tool_use","id":"tu4","name":"Bash","input":{"command":"cargo clippy"}}]},
-          {"idx": 7, "role": "tool", "content": "ok",
-           "blocks": [{"type":"tool_result","tool_use_id":"tu4","content":"ok","exit_code":0}]}
+    write_claude_bash_transcript(
+        tmp.path(),
+        "test-session-2350",
+        &[
+            ("cargo build --release", false),
+            ("cd /tmp", false),
+            ("cargo test --lib", true),
+            ("cargo clippy", false),
         ],
-        "metadata": {}
-      }
-    ]"#;
-
-    for dir in &cache_variants {
-        std::fs::write(dir.join("sessions.json"), session_json)
-            .expect("write session file variant");
-    }
-    let _ = &cache_dir;
+    );
 
     let output = host_isolation::isolated_command(&binary)
-        .args(["learn", "procedure", "from-session", "test-session-2350"])
+        .args([
+            "learn",
+            "procedure",
+            "from-session",
+            "claude-code-native:test-session-2350",
+        ])
         .env("HOME", &home)
         .env("XDG_DATA_HOME", format!("{}/xdg-data", home))
         .env("XDG_CACHE_HOME", format!("{}/xdg-cache", home))
+        .env("TERRAPHIM_SESSIONS_CACHE_DIR", &cache_dir)
+        .current_dir(tmp.path())
         .output()
         .expect("run binary");
 
@@ -522,69 +536,58 @@ fn procedure_from_session_deduplicates_on_repeat() {
     let binary = require_binary!();
     let tmp = tempfile::tempdir().expect("create temp dir");
     let home = tmp.path().to_string_lossy().to_string();
+    let cache_dir = tmp.path().join("session-cache");
+    write_claude_bash_transcript(tmp.path(), "dedup-session-2350", &[("cargo build", false)]);
 
-    let home_path = tmp.path().join("home");
-    let cache_variants = [
-        tmp.path().join("xdg-cache").join("terraphim-agent"),
-        home_path.join(".cache").join("terraphim-agent"),
-        home_path
-            .join("Library")
-            .join("Caches")
-            .join("terraphim-agent"),
-        tmp.path()
-            .join("Library")
-            .join("Caches")
-            .join("terraphim-agent"),
-    ];
-    for dir in &cache_variants {
-        std::fs::create_dir_all(dir).expect("create cache dir variants");
-    }
-
-    let session_json = r#"[
-      {
-        "id": "dedup-session-2350",
-        "source": "test",
-        "external_id": "dedup-session-2350",
-        "title": null,
-        "source_path": "/dev/null",
-        "started_at": null,
-        "ended_at": null,
-        "messages": [
-          {"idx": 0, "role": "assistant", "content": "cmd",
-           "blocks": [{"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"cargo build"}}]},
-          {"idx": 1, "role": "tool", "content": "ok",
-           "blocks": [{"type":"tool_result","tool_use_id":"tu1","content":"ok","exit_code":0}]}
-        ],
-        "metadata": {}
-      }
-    ]"#;
-
-    for dir in &cache_variants {
-        std::fs::write(dir.join("sessions.json"), session_json)
-            .expect("write session file variant");
-    }
-
-    let run = |extra_args: &[&str]| {
+    let run_from_session = || {
         host_isolation::isolated_command(&binary)
-            .args(["learn", "procedure", "from-session", "dedup-session-2350"])
-            .args(extra_args)
+            .args([
+                "learn",
+                "procedure",
+                "from-session",
+                "claude-code-native:dedup-session-2350",
+            ])
             .env("HOME", &home)
             .env("XDG_DATA_HOME", format!("{}/xdg-data", home))
             .env("XDG_CACHE_HOME", format!("{}/xdg-cache", home))
+            .env("TERRAPHIM_SESSIONS_CACHE_DIR", &cache_dir)
+            .current_dir(tmp.path())
             .output()
             .expect("run binary")
     };
 
     // First run: creates a procedure
-    let first = run(&[]);
+    let first = run_from_session();
     assert!(
         first.status.success(),
         "first run should succeed, stderr: {}",
         String::from_utf8_lossy(&first.stderr)
     );
 
+    // Deduplication intentionally requires a high-confidence existing
+    // procedure. One recorded success raises this synthetic procedure to 100%.
+    let first_stdout = String::from_utf8_lossy(&first.stdout);
+    let procedure_id = first_stdout
+        .split("(ID: ")
+        .nth(1)
+        .and_then(|tail| tail.split(')').next())
+        .expect("created procedure ID");
+    let confidence = host_isolation::isolated_command(&binary)
+        .args(["learn", "procedure", "success", procedure_id])
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", format!("{}/xdg-data", home))
+        .env("XDG_CACHE_HOME", format!("{}/xdg-cache", home))
+        .current_dir(tmp.path())
+        .output()
+        .expect("record procedure success");
+    assert!(
+        confidence.status.success(),
+        "recording confidence should succeed: {}",
+        String::from_utf8_lossy(&confidence.stderr)
+    );
+
     // Second run: same session, should still succeed (dedup merges or reuses)
-    let second = run(&[]);
+    let second = run_from_session();
     assert!(
         second.status.success(),
         "second run should succeed, stderr: {}",
@@ -597,17 +600,14 @@ fn procedure_from_session_deduplicates_on_repeat() {
         .env("HOME", &home)
         .env("XDG_DATA_HOME", format!("{}/xdg-data", home))
         .env("XDG_CACHE_HOME", format!("{}/xdg-cache", home))
+        .current_dir(tmp.path())
         .output()
         .expect("list procedures");
 
     let list_stdout = String::from_utf8_lossy(&list_output.stdout);
-    // CURRENT semantics (save_with_dedup): dedup only merges when the existing
-    // procedure is high-confidence; a fresh 0%-confidence procedure does not
-    // merge, so two identical runs yield two procedures. The original test
-    // asserted the older always-merge behaviour (see review of PR #21).
     assert!(
-        list_stdout.contains("(2 of 2)"),
-        "expected 2 procedures under current no-merge-at-0%-confidence semantics, got: {}",
+        list_stdout.contains("(1 of 1)"),
+        "expected repeat import to leave one procedure, got: {}",
         list_stdout
     );
 }

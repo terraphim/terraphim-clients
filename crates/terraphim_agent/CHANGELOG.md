@@ -2,6 +2,30 @@
 
 All notable changes to terraphim_agent are documented here.
 
+## [3.1.3] - 2026-12-27
+
+### Added
+- `librarian`: changes a layer of terms, norms and rules through proposals, a
+  machine gate and recorded human decisions (#665).
+- `sessions` imports from MiniMax, Devin, Grok, Nimbalyst, Kilo and Antigravity
+  (#670).
+- `sessions` keeps the imported sessions in a cache file and imports again when a
+  source file changes (#668). `--refresh` imports again, `--no-cache` ignores the
+  file, and `TERRAPHIM_SESSIONS_CACHE_DIR` sets its folder.
+
+### Fixed
+- `search` in offline mode looks for a complete role term in the spelling of the
+  query and in its canonical form, and ranks before it applies the limit (#686).
+  For one identifier with letters and digits, results without a graph score order
+  by the revision number that follows it.
+- `replace` replaces an input that is one complete role term, whatever its case
+  (#686).
+- `sessions search` finds literal text again, and one Claude session no longer
+  appears twice when two connectors read it (#667).
+- An import limit keeps the newest sessions of all sources together, not the
+  first ones in connector order (#670).
+- More forms of keys that start with `sk-` are redacted from sessions (#668).
+
 ## [3.0.0] - Unreleased
 
 ### Changed
