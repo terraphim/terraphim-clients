@@ -40,7 +40,7 @@ git rev-parse --git-dir >/dev/null 2>&1 || { echo "publish-gate: not a git repos
 # The crate must exist in this workspace, otherwise the gate is checking
 # provenance for something it is not about to publish.
 cargo metadata --no-deps --format-version 1 2>/dev/null \
-    | grep -q "\"name\":\"${CRATE}\"" \
+    | grep "\"name\":\"${CRATE}\"" >/dev/null \
     || { echo "publish-gate: '${CRATE}' is not a member of this workspace" >&2; exit 2; }
 
 # 1. Clean worktree. Both the index and the working tree must be clean, and no
