@@ -337,7 +337,12 @@ impl Session {
             .find(|m| m.role == MessageRole::User)
             .map(|m| {
                 if m.content.len() > 100 {
-                    format!("{}...", &m.content[..100])
+                    // Truncate on a char boundary so multibyte text (CJK, arrows) cannot panic.
+                    let mut end = 100;
+                    while !m.content.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    format!("{}...", &m.content[..end])
                 } else {
                     m.content.clone()
                 }
@@ -832,5 +837,45 @@ mod file_access_tests {
         let deserialized: FileAccess = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.path, access.path);
         assert_eq!(deserialized.operation, access.operation);
+    }
+
+    #[test]
+    fn summary_truncates_multibyte_content_on_char_boundary() {
+        // 99 ASCII bytes, then a 3-byte CJK char straddling byte 100, then an arrow.
+        let content = format!("{}{}{}", "a".repeat(99), "用", "→ tail that is long enough");
+        let session = Session {
+            id: "utf8-summary".to_string(),
+            source: "kilo".to_string(),
+            external_id: "external".to_string(),
+            title: None,
+            source_path: std::path::PathBuf::from("kilo.db"),
+            started_at: None,
+            ended_at: None,
+            messages: vec![Message::text(0, MessageRole::User, content)],
+            metadata: SessionMetadata::default(),
+        };
+        let summary = session.summary().expect("summary");
+        assert_eq!(summary, format!("{}...", "a".repeat(99)));
+
+        // A 3-byte arrow starting at byte 99 also straddles byte 100.
+        let content = format!(
+            "{}{}{}",
+            "b".repeat(99),
+            "→",
+            " more text to exceed the limit"
+        );
+        let session = Session {
+            messages: vec![Message::text(0, MessageRole::User, content)],
+            ..session
+        };
+        let summary = session.summary().expect("summary");
+        assert_eq!(summary, format!("{}...", "b".repeat(99)));
+
+        // Short multibyte content is returned unchanged.
+        let session = Session {
+            messages: vec![Message::text(0, MessageRole::User, "用→")],
+            ..session
+        };
+        assert_eq!(session.summary().as_deref(), Some("用→"));
     }
 }
