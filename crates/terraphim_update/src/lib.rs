@@ -59,6 +59,25 @@ fn first_token<const N: usize>(candidates: [Option<String>; N]) -> Option<String
         .find(|token| !token.is_empty())
 }
 
+/// The archive `{bin_name}-{version}-{target}` for the first of `targets` that
+/// the release has.
+fn select_archive<'a>(
+    assets: &'a [self_update::ReleaseAsset],
+    bin_name: &str,
+    targets: &[String],
+) -> Option<&'a self_update::ReleaseAsset> {
+    let extension = if cfg!(windows) { "zip" } else { "tar.gz" };
+    targets.iter().find_map(|target| {
+        assets.iter().find(|asset| {
+            asset
+                .name()
+                .strip_prefix(&format!("{bin_name}-"))
+                .and_then(|rest| rest.strip_suffix(&format!("-{target}.{extension}")))
+                .is_some_and(|version| semver::Version::parse(version).is_ok())
+        })
+    })
+}
+
 /// Where and how to reach GitHub Releases.
 ///
 /// Every `self_update` GitHub builder is created through
@@ -95,11 +114,24 @@ impl GitHubSource {
     }
 
     /// A `self_update` GitHub builder with repository, binary name, version,
-    /// auth token, API URL and install path applied.
+    /// auth token, API URL and install path applied. An update through it takes
+    /// only an archive of this program for this host, and runs the new program
+    /// before it replaces the installed one.
     fn builder(
         &self,
         bin_name: &str,
         current_version: &str,
+    ) -> Result<self_update::backends::github::UpdateBuilder> {
+        // Install path keeps the original (possibly underscored) name
+        let install_path = platform::get_binary_path(bin_name)?;
+        self.builder_for(bin_name, current_version, Path::new(&install_path))
+    }
+
+    fn builder_for(
+        &self,
+        bin_name: &str,
+        current_version: &str,
+        install_path: &Path,
     ) -> Result<self_update::backends::github::UpdateBuilder> {
         // self_update's own client, on a builder that also trusts the bundled
         // Mozilla roots, so that it works without a system CA store.
@@ -111,7 +143,8 @@ impl GitHubSource {
         builder.repo_owner(&self.repo_owner);
         builder.repo_name(&self.repo_name);
         // Release assets use hyphenated names (terraphim_agent -> terraphim-agent)
-        builder.bin_name(bin_name.replace('_', "-"));
+        let release_name = bin_name.replace('_', "-");
+        builder.bin_name(&release_name);
         builder.current_version(current_version);
         if let Some(token) = &self.auth_token {
             builder.auth_token(token);
@@ -119,8 +152,18 @@ impl GitHubSource {
         if let Some(url) = &self.api_url {
             builder.api_base_url(url);
         }
-        // Install path keeps the original (possibly underscored) name
-        builder.bin_install_path(platform::get_binary_path(bin_name)?);
+        builder.bin_install_path(install_path);
+        // By default self_update takes the first asset with the target in its
+        // name. A release holds several programs, so that can be another
+        // program, or a GNU build for a MUSL program.
+        builder.asset_matcher(move |assets| {
+            select_archive(assets, &release_name, &manifest::current_target_triples()).cloned()
+        });
+        let install_path = install_path.to_path_buf();
+        builder.verify_binary(move |program| {
+            TerraphimUpdater::ensure_program_starts_beside(&install_path, program)
+                .map_err(|e| self_update::Error::verification_rejected(e.to_string()))
+        });
         Ok(builder)
     }
 
@@ -648,8 +691,9 @@ impl TerraphimUpdater {
                     update_command,
                 });
             }
+            //    A failure here is definitive: GitHub has the same archive.
             if let Err(e) = Self::install_verified_archive(&archive_path, &bin_name) {
-                return Err(anyhow!("install failed: {e}"));
+                return Ok(UpdateStatus::Failed(format!("install failed: {e}")));
             }
             Ok(UpdateStatus::Updated {
                 from_version: current_version,
@@ -1126,7 +1170,7 @@ impl TerraphimUpdater {
 
     /// Download release archive to a temporary file with fallback support
     ///
-    /// For Linux x86_64, tries GNU first, then falls back to MUSL if GNU is not available
+    /// Tries the targets of [`manifest::current_target_triples`] in order.
     fn download_release_archive(
         repo_owner: &str,
         repo_name: &str,
@@ -1138,7 +1182,7 @@ impl TerraphimUpdater {
         let bin_name_in_asset = bin_name.replace('_', "-");
 
         // Determine current platform and get list of targets to try (for fallback)
-        let targets = Self::get_target_triples_with_fallback()?;
+        let targets = manifest::current_target_triples();
 
         // Try each target in order
         let mut last_error = None;
@@ -1237,42 +1281,6 @@ impl TerraphimUpdater {
         assets
     }
 
-    /// Get the target triples to try for the current platform
-    ///
-    /// For Linux x86_64, returns both GNU and MUSL variants (GNU first, MUSL fallback)
-    fn get_target_triples_with_fallback() -> Result<Vec<String>> {
-        use std::env::consts::{ARCH, OS};
-
-        let target = format!("{}-{}", ARCH, OS);
-
-        // Map Rust targets to common release naming conventions
-        // For Linux x86_64, try GNU first, then MUSL as fallback
-        // For macOS, try the native architecture first, then fall back to
-        // universal binaries which work on both Intel and Apple Silicon
-        let targets = match target.as_str() {
-            "x86_64-linux" => vec![
-                "x86_64-unknown-linux-gnu".to_string(),
-                "x86_64-unknown-linux-musl".to_string(),
-            ],
-            "aarch64-linux" => vec![
-                "aarch64-unknown-linux-gnu".to_string(),
-                "aarch64-unknown-linux-musl".to_string(),
-            ],
-            "x86_64-windows" => vec!["x86_64-pc-windows-msvc".to_string()],
-            "x86_64-macos" => vec![
-                "x86_64-apple-darwin".to_string(),
-                "universal-apple-darwin".to_string(),
-            ],
-            "aarch64-macos" => vec![
-                "aarch64-apple-darwin".to_string(),
-                "universal-apple-darwin".to_string(),
-            ],
-            _ => vec![target],
-        };
-
-        Ok(targets)
-    }
-
     /// Install a verified archive to the current binary location
     fn install_verified_archive(archive_path: &Path, bin_name: &str) -> Result<()> {
         info!("Installing verified archive {:?}", archive_path);
@@ -1292,6 +1300,12 @@ impl TerraphimUpdater {
             .parent()
             .ok_or_else(|| anyhow!("Cannot determine install directory"))?;
 
+        Self::install_archive_into(archive_path, install_dir, bin_name)
+    }
+
+    /// Extract the archive next to the installed program, check that the new
+    /// program starts, and move it into place.
+    fn install_archive_into(archive_path: &Path, install_dir: &Path, bin_name: &str) -> Result<()> {
         info!("Installing to directory: {:?}", install_dir);
 
         // Stage the extraction into a temp dir *inside* install_dir so the
@@ -1327,6 +1341,44 @@ impl TerraphimUpdater {
         Ok(())
     }
 
+    /// Run the new program once before it replaces the installed one. A build
+    /// that cannot start on this host, for example because the glibc is too
+    /// old, would leave the user with a program that cannot update itself.
+    fn ensure_program_starts(program: &Path) -> Result<()> {
+        let output = std::process::Command::new(program)
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| {
+                anyhow!("the new program does not start here, the installed one stays: {e}")
+            })?;
+        if !output.status.success() {
+            return Err(anyhow!(
+                "the new program does not start here, the installed one stays ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(())
+    }
+
+    /// [`Self::ensure_program_starts`] for a program outside the install
+    /// directory. It runs a copy beside the installed program, because no
+    /// program starts from a temporary directory that is mounted `noexec`.
+    fn ensure_program_starts_beside(installed: &Path, program: &Path) -> Result<()> {
+        let install_dir = installed
+            .parent()
+            .ok_or_else(|| anyhow!("Cannot determine install directory"))?;
+        let name = program
+            .file_name()
+            .ok_or_else(|| anyhow!("the new program has no file name"))?;
+        let cannot_write = |e| anyhow!("cannot write to {}: {e}", install_dir.display());
+        let staging = tempfile::tempdir_in(install_dir).map_err(cannot_write)?;
+        let staged = staging.path().join(name);
+        fs::copy(program, &staged).map_err(cannot_write)?;
+        Self::ensure_program_starts(&staged)
+    }
+
     /// Move staged binaries from `staging` into `install_dir` via atomic
     /// `rename`, handling the "replace currently-running executable" case.
     #[cfg(unix)]
@@ -1341,6 +1393,7 @@ impl TerraphimUpdater {
             let mut perms = fs::metadata(&staged)?.permissions();
             perms.set_mode(0o755);
             fs::set_permissions(&staged, perms)?;
+            Self::ensure_program_starts(&staged)?;
             let dst = install_dir.join(&name);
             std::fs::rename(&staged, &dst)
                 .map_err(|e| anyhow!("rename {staged:?} -> {dst:?} failed: {e}"))?;
@@ -1358,6 +1411,7 @@ impl TerraphimUpdater {
             if !staged.exists() {
                 continue;
             }
+            Self::ensure_program_starts(&staged)?;
             let dst = install_dir.join(&name);
             let _ = std::fs::remove_file(&dst);
             std::fs::rename(&staged, &dst).or_else(|_| {
@@ -2672,18 +2726,247 @@ mod tests {
         assert_eq!(assets[1], "terraphim-agent-universal-apple-darwin");
     }
 
-    #[test]
-    fn test_macos_targets_include_universal_fallback() {
-        // This test verifies the target list includes universal binary fallback
-        // We can't easily mock std::env::consts, but we can verify the function
-        // doesn't panic and returns the expected structure for known platforms
+    /// A signed release archive holds one program. These tests use a shell
+    /// script as the program, so the start check really runs it.
+    #[cfg(unix)]
+    fn archive_with_program(dir: &Path, bin_name: &str, script: &str) -> PathBuf {
+        let path = dir.join(format!("{bin_name}.tar.gz"));
+        let encoder = flate2::write::GzEncoder::new(
+            fs::File::create(&path).unwrap(),
+            flate2::Compression::default(),
+        );
+        let mut archive = tar::Builder::new(encoder);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(script.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        archive
+            .append_data(&mut header, bin_name, script.as_bytes())
+            .unwrap();
+        archive.into_inner().unwrap().finish().unwrap();
+        path
+    }
 
-        // For x86_64-macos, should include both native and universal
-        // For aarch64-macos, should include both native and universal
-        // Note: We can't directly test the match arms without mocking,
-        // but we can verify the function runs without error
-        let targets = TerraphimUpdater::get_target_triples_with_fallback().unwrap();
-        assert!(!targets.is_empty(), "Should return at least one target");
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(start_check)]
+    fn test_install_keeps_the_old_program_when_the_new_one_does_not_start() {
+        let work = tempfile::tempdir().unwrap();
+        let install_dir = work.path().join("bin");
+        fs::create_dir(&install_dir).unwrap();
+        let installed = install_dir.join("terraphim-start-test");
+        fs::write(&installed, "old program").unwrap();
+        // What the loader does with a build that needs a newer glibc.
+        let archive = archive_with_program(
+            work.path(),
+            "terraphim-start-test",
+            "#!/bin/sh\necho \"libc.so.6: version GLIBC_2.39 not found\" >&2\nexit 1\n",
+        );
+
+        let error =
+            TerraphimUpdater::install_archive_into(&archive, &install_dir, "terraphim-start-test")
+                .unwrap_err()
+                .to_string();
+
+        assert!(error.contains("GLIBC_2.39 not found"), "{error}");
+        assert_eq!(fs::read_to_string(&installed).unwrap(), "old program");
+        assert_eq!(
+            fs::read_dir(&install_dir).unwrap().count(),
+            1,
+            "the staged files must be gone"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(start_check)]
+    fn test_install_replaces_the_old_program_when_the_new_one_starts() {
+        let work = tempfile::tempdir().unwrap();
+        let install_dir = work.path().join("bin");
+        fs::create_dir(&install_dir).unwrap();
+        let installed = install_dir.join("terraphim-start-test");
+        fs::write(&installed, "old program").unwrap();
+        let script = "#!/bin/sh\n[ \"$1\" = --version ] || exit 2\necho new 2.0.0\n";
+        let archive = archive_with_program(work.path(), "terraphim-start-test", script);
+
+        TerraphimUpdater::install_archive_into(&archive, &install_dir, "terraphim-start-test")
+            .unwrap();
+
+        assert_eq!(fs::read_to_string(&installed).unwrap(), script);
+    }
+
+    /// Serves a GitHub release `v2.0.0` with these archives, in this order, on
+    /// loopback. Returns the API base URL.
+    #[cfg(unix)]
+    fn github_release(archives: Vec<(String, Vec<u8>)>) -> String {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let assets: Vec<String> = archives
+            .iter()
+            .map(|(name, _)| format!(r#"{{"name":"{name}","url":"{url}/asset/{name}"}}"#))
+            .collect();
+        let release = format!(
+            r#"{{"tag_name":"v2.0.0","name":"v2.0.0","created_at":"2026-10-04T22:20:41Z","assets":[{}]}}"#,
+            assets.join(",")
+        );
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut head = Vec::new();
+                let mut buffer = [0; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&buffer[..n]),
+                    }
+                }
+                let request = String::from_utf8_lossy(&head).to_string();
+                let asset = archives
+                    .iter()
+                    .find(|(name, _)| request.starts_with(&format!("GET /asset/{name} ")));
+                let body: Vec<u8> = if let Some((_, archive)) = asset {
+                    archive.clone()
+                } else if request.contains("/releases/latest ") {
+                    release.clone().into_bytes()
+                } else {
+                    format!("[{release}]").into_bytes()
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&body);
+            }
+        });
+        url
+    }
+
+    /// Update an installed file through the builder that every GitHub update
+    /// uses. Like a real release, this one has the archive of another program
+    /// for the same target first. Returns the result and the content of the file
+    /// afterwards. The signature is left out: only the release key can sign.
+    #[cfg(unix)]
+    fn update_through_github(script: &str) -> (Result<(), String>, String) {
+        let bin = "terraphim-start-test";
+        let work = tempfile::tempdir().unwrap();
+        let installed = work.path().join(bin);
+        fs::write(&installed, "old program").unwrap();
+        let target = &manifest::current_target_triples()[0];
+        let archives = [
+            ("terraphim-another-program", "#!/bin/sh\nexit 0\n"),
+            (bin, script),
+        ]
+        .map(|(name, script)| {
+            let archive = archive_with_program(work.path(), name, script);
+            let asset_name = format!("{name}-2.0.0-{target}.tar.gz");
+            (asset_name, fs::read(archive).unwrap())
+        });
+        let source = GitHubSource {
+            repo_owner: "terraphim".to_string(),
+            repo_name: "terraphim-clients".to_string(),
+            auth_token: None,
+            api_url: Some(github_release(archives.to_vec())),
+        };
+        let mut builder = source.builder_for(bin, "1.0.0", &installed).unwrap();
+        builder.show_download_progress(false);
+        builder.no_confirm(true);
+        let result = builder.build().unwrap().update();
+        (
+            result.map(|_| ()).map_err(|e| e.to_string()),
+            fs::read_to_string(&installed).unwrap(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(start_check)]
+    fn test_github_update_keeps_the_old_program_when_the_new_one_does_not_start() {
+        let (result, installed) = update_through_github(
+            "#!/bin/sh\necho \"libc.so.6: version GLIBC_2.39 not found\" >&2\nexit 1\n",
+        );
+        let error = result.unwrap_err();
+        assert!(error.contains("GLIBC_2.39 not found"), "{error}");
+        assert_eq!(installed, "old program");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(start_check)]
+    fn test_github_update_replaces_the_old_program_when_the_new_one_starts() {
+        // Starts only next to the installed program. In a temporary directory
+        // that is mounted `noexec` no program starts.
+        let script = "#!/bin/sh\n[ \"$1\" = --version ] || exit 2\n\
+            [ -e \"$(dirname \"$0\")/../terraphim-start-test\" ] || exit 126\necho new 2.0.0\n";
+        let (result, installed) = update_through_github(script);
+        result.unwrap();
+        assert_eq!(installed, script);
+    }
+
+    /// The assets of the public release v3.1.3, in the order of the GitHub API.
+    #[cfg(not(windows))]
+    const RELEASE_3_1_3: [&str; 18] = [
+        "SHA256SUMS",
+        "terraphim-agent-3.1.3-aarch64-apple-darwin.tar.gz",
+        "terraphim-agent-3.1.3-aarch64-unknown-linux-musl.tar.gz",
+        "terraphim-agent-3.1.3-universal-apple-darwin.tar.gz",
+        "terraphim-agent-3.1.3-x86_64-apple-darwin.tar.gz",
+        "terraphim-agent-3.1.3-x86_64-unknown-linux-gnu.tar.gz",
+        "terraphim-agent-3.1.3-x86_64-unknown-linux-musl.tar.gz",
+        "terraphim-cli-3.1.3-aarch64-apple-darwin.tar.gz",
+        "terraphim-cli-3.1.3-aarch64-unknown-linux-musl.tar.gz",
+        "terraphim-cli-3.1.3-x86_64-apple-darwin.tar.gz",
+        "terraphim-cli-3.1.3-x86_64-unknown-linux-gnu.tar.gz",
+        "terraphim-cli-3.1.3-x86_64-unknown-linux-musl.tar.gz",
+        "terraphim-grep-3.1.3-aarch64-apple-darwin.tar.gz",
+        "terraphim-grep-3.1.3-aarch64-unknown-linux-musl.tar.gz",
+        "terraphim-grep-3.1.3-universal-apple-darwin.tar.gz",
+        "terraphim-grep-3.1.3-x86_64-apple-darwin.tar.gz",
+        "terraphim-grep-3.1.3-x86_64-unknown-linux-gnu.tar.gz",
+        "terraphim-grep-3.1.3-x86_64-unknown-linux-musl.tar.gz",
+    ];
+
+    #[cfg(not(windows))]
+    fn selected(names: &[&str], bin_name: &str, targets: &[&str]) -> Option<String> {
+        let assets: Vec<_> = names
+            .iter()
+            .map(|name| self_update::ReleaseAsset::new(*name, "https://example.invalid"))
+            .collect();
+        let targets: Vec<_> = targets.iter().map(|target| target.to_string()).collect();
+        select_archive(&assets, bin_name, &targets).map(|asset| asset.name().to_string())
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn test_github_archive_is_the_one_of_this_program_and_host() {
+        let gnu = "x86_64-unknown-linux-gnu";
+        let musl = "x86_64-unknown-linux-musl";
+        let arm_musl = "aarch64-unknown-linux-musl";
+        let intel_mac = "x86_64-apple-darwin";
+        for bin in ["terraphim-agent", "terraphim-cli", "terraphim-grep"] {
+            for (targets, expected) in [
+                (vec![gnu, musl], gnu),
+                (vec![musl], musl),
+                (vec!["aarch64-unknown-linux-gnu", arm_musl], arm_musl),
+                (vec![intel_mac, "universal-apple-darwin"], intel_mac),
+            ] {
+                assert_eq!(
+                    selected(&RELEASE_3_1_3, bin, &targets),
+                    Some(format!("{bin}-3.1.3-{expected}.tar.gz"))
+                );
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn test_github_musl_program_never_gets_another_build() {
+        let musl = "x86_64-unknown-linux-musl";
+        let without_musl: Vec<_> = RELEASE_3_1_3
+            .into_iter()
+            .filter(|name| !name.contains(musl))
+            .collect();
+        assert_eq!(selected(&without_musl, "terraphim-grep", &[musl]), None);
     }
 
     #[test]

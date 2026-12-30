@@ -208,6 +208,7 @@ class ReleaseBinariesWorkflowContract(unittest.TestCase):
             ("build-binaries", f"actions/checkout@{CHECKOUT_SHA}", "${{ needs.preflight.outputs.source_sha }}"),
             ("stage-canonical-linux", f"actions/checkout@{CHECKOUT_SHA}", "${{ needs.preflight.outputs.source_sha }}"),
             ("build-client-packages", f"actions/checkout@{CHECKOUT_SHA}", "${{ needs.preflight.outputs.source_sha }}"),
+            ("sign-client-rpms", f"actions/checkout@{CHECKOUT_SHA}", "${{ needs.preflight.outputs.source_sha }}"),
             ("sign-and-notarize-macos", f"actions/checkout@{CHECKOUT_SHA}", "${{ needs.preflight.outputs.source_sha }}"),
             ("seal-release-stage", f"actions/checkout@{CHECKOUT_SHA}", "${{ needs.preflight.outputs.source_sha }}"),
         ]
@@ -220,7 +221,7 @@ class ReleaseBinariesWorkflowContract(unittest.TestCase):
         self.assert_release_checkout_contract(text)
 
         ref_pattern = r"^\s+ref: \$\{\{ (?:steps\.contract|needs\.preflight)\.outputs\.source_sha \}\}\n"
-        for checkout_index in range(6):
+        for checkout_index in range(7):
             with self.subTest(mutation="delete-checkout-ref", checkout=checkout_index):
                 mutant = remove_nth_matching_line(text, ref_pattern, checkout_index)
                 with self.assertRaises(AssertionError):
@@ -253,6 +254,7 @@ class ReleaseBinariesWorkflowContract(unittest.TestCase):
             ".github/scripts/nfpm/tests/test_client_nfpm_policy.sh",
             ".github/scripts/nfpm/tests/test_client_nfpm_static_lint.sh",
             ".github/scripts/nfpm/tests/test_client_nfpm_strip.sh",
+            ".github/scripts/nfpm/tests/test_sign_client_rpms.sh",
             ".github/scripts/nfpm/tests/test_verify_nfpm.sh",
             ".github/scripts/release/tests/test_assemble_client_release_inventory.sh",
         )
@@ -315,6 +317,7 @@ class ReleaseBinariesWorkflowContract(unittest.TestCase):
             ".github/scripts/nfpm/tests/test_client_nfpm_policy.sh",
             ".github/scripts/nfpm/tests/test_client_nfpm_static_lint.sh",
             ".github/scripts/nfpm/tests/test_client_nfpm_strip.sh",
+            ".github/scripts/nfpm/tests/test_sign_client_rpms.sh",
             ".github/scripts/nfpm/tests/test_verify_nfpm.sh",
             ".github/scripts/release/tests/test_assemble_client_release_inventory.sh",
         )
@@ -333,7 +336,7 @@ class ReleaseBinariesWorkflowContract(unittest.TestCase):
     def test_matrix_is_the_exact_five_lane_self_hosted_contract(self) -> None:
         text = workflow_text()
         expected = {
-            ("[self-hosted, Linux, X64, release-linux]", "x86_64-unknown-linux-gnu", "false"),
+            ("[self-hosted, Linux, X64, release-linux]", "x86_64-unknown-linux-gnu", "true"),
             ("[self-hosted, Linux, X64, release-linux]", "x86_64-unknown-linux-musl", "true"),
             ("[self-hosted, Linux, X64, release-linux]", "aarch64-unknown-linux-musl", "true"),
             ("[self-hosted, macOS, ARM64, release-macos]", "x86_64-apple-darwin", "false"),
@@ -388,6 +391,22 @@ class ReleaseBinariesWorkflowContract(unittest.TestCase):
         self.assertIn('scripts/validate_release_binary.py "$TARGET" "$path"', block)
         self.assertIn("--version", block)
         self.assertIn('[ "$reported" = "$VERSION" ]', block)
+
+    def test_gnu_binaries_start_on_an_old_glibc_before_they_are_collected(self) -> None:
+        # Programs up to 3.1.3 always update to the GNU build (issue 717).
+        block = job_block("build-binaries")
+        start = block.index("- name: Start the GNU binaries on the oldest supported glibc")
+        self.assertLess(start, block.index("- name: Collect canonical binaries"))
+        step = block[start : block.index("\n      - ", start)]
+        self.assertIn("if: matrix.target == 'x86_64-unknown-linux-gnu'", step)
+        self.assertIn("set -euo pipefail", step)
+        self.assertIn("for binary in terraphim-agent terraphim-cli terraphim-grep", step)
+        self.assertRegex(step, r"rockylinux:8@sha256:[0-9a-f]{64}")
+        self.assertIn('"/$binary" --version', step)
+        self.assertNotIn("continue-on-error", step)
+        # The default cross image follows new Ubuntu releases.
+        image = tomllib.loads(CROSS.read_text())["target"]["x86_64-unknown-linux-gnu"]["image"]
+        self.assertRegex(image, r"manylinux_2_28_x86_64@sha256:[0-9a-f]{64}$")
 
     def test_qemu_is_installed_only_when_the_runner_lacks_it(self) -> None:
         # The release-linux runner can be a host without apt-get (issue 706).
@@ -520,9 +539,12 @@ class ReleaseBinariesWorkflowContract(unittest.TestCase):
                 1,
             ),
             "invert-success": text.replace(
-                "needs.build-client-packages.result == 'success'",
-                "needs.build-client-packages.result != 'success'",
-                1,
+                seal,
+                seal.replace(
+                    "needs.build-client-packages.result == 'success'",
+                    "needs.build-client-packages.result != 'success'",
+                    1,
+                ),
             ),
             "delete-skipped": text.replace(
                 " || needs.build-client-packages.result == 'skipped'", "", 1
@@ -794,6 +816,7 @@ class ReleaseBinariesWorkflowContract(unittest.TestCase):
             "build-binaries",
             "stage-canonical-linux",
             "build-client-packages",
+            "sign-client-rpms",
             "create-universal-macos",
             "sign-and-notarize-macos",
             "seal-release-stage",
@@ -849,6 +872,7 @@ class ReleaseBinariesWorkflowContract(unittest.TestCase):
             "build-binaries",
             "stage-canonical-linux",
             "build-client-packages",
+            "sign-client-rpms",
             "create-universal-macos",
             "sign-and-notarize-macos",
             "seal-release-stage",
@@ -988,28 +1012,35 @@ class ReleaseBinariesWorkflowContract(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_managed_packages_are_unsigned_stage_only_pending_3336(self) -> None:
-        # The DEB/RPM managed packages carry no package-manager signature and
-        # no centralized provenance attestation (#3336). sign-release-archives
-        # (an unmodified, previously-reviewed script) signs *.tar.gz only, so
-        # this asserts the boundary stays machine-enforced at the only two
-        # places that could silently widen it: no signing tool is ever invoked
-        # against a .deb/.rpm and no public package repository writer exists.
+    def test_only_the_signing_job_signs_rpms_and_only_one_step_sees_the_key(self) -> None:
+        text = workflow_text()
+        job = job_block("sign-client-rpms")
+        self.assertIn("    environment: tsm-production-release\n", job)
+        self.assertIn("needs.build-client-packages.result == 'success'", job)
+        for name in ("secrets.RPM_SIGNING_KEY", "sign-client-rpms.sh"):
+            self.assertEqual(text.count(name), 1, name)
+        (step,) = [part for part in job.split("\n      - ") if "secrets." in part]
+        self.assertIn("sign-client-rpms.sh", step)
+        public_key = ROOT / ".github" / "release-signing" / "rpm-signing-public-key.asc"
+        self.assertEqual(job.count(str(public_key.relative_to(ROOT))), 2)
+        self.assertTrue(public_key.read_text().startswith("-----BEGIN PGP PUBLIC KEY BLOCK-----\n"))
+        # The signed packages go to the seal, and only after the install check.
+        self.assertLess(job.index("sign-client-rpms.sh"), job.index("check-signed-rpms.sh"))
+        self.assertLess(job.index("check-signed-rpms.sh"), job.index("name: signed-client-managed-packages"))
+        seal = job_block("seal-release-stage")
+        self.assertIn("name: signed-client-managed-packages\n", seal)
+        self.assertNotIn("name: client-managed-packages", seal)
+        self.assertIn("needs.sign-client-rpms.result == needs.build-client-packages.result &&", seal)
+
+    def test_managed_packages_are_stage_only_pending_3336(self) -> None:
+        # The managed packages carry no centralized provenance attestation
+        # (#3336), and the DEBs carry no signature. This asserts that no DEB
+        # signing tool is invoked and no public package repository writer
+        # exists. The RPM signing is bound to its job by the test above.
         text = workflow_text()
 
-        forbidden_signing_tools = (
-            "debsigs",
-            "dpkg-sig",
-            "rpmsign",
-            "rpm --addsign",
-            "rpm --resign",
-        )
-        for tool in forbidden_signing_tools:
-            self.assertNotIn(
-                tool,
-                text,
-                f"DEB/RPM packages must remain unsigned pending #3336: found {tool!r}",
-            )
+        for tool in ("debsigs", "dpkg-sig"):
+            self.assertNotIn(tool, text)
 
         forbidden_repo_publishers = ("reprepro", "createrepo", "aptly", "apt-ftparchive")
         for tool in forbidden_repo_publishers:
@@ -1026,7 +1057,7 @@ class ReleaseBinariesWorkflowContract(unittest.TestCase):
         assemble_script = (
             ROOT / ".github" / "scripts" / "release" / "assemble-client-release-inventory.sh"
         ).read_text()
-        self.assertIn("UNSIGNED-STAGE-ONLY", assemble_script)
+        self.assertIn("PACKAGES-STAGE-ONLY", assemble_script)
         self.assertIn("https://github.com/terraphim/terraphim-ai/issues/3336", assemble_script)
 
 

@@ -326,26 +326,28 @@ if [[ -n "$MANAGED_STAGING" ]]; then
     done
 
     # Machine-encoded promotion boundary (#3336): the managed DEB/RPM
-    # packages carry no package-manager signature and no centralized
-    # provenance attestation beyond the per-target SHA-256 manifest verified
-    # above. This is a stage-only producer -- it must not be mistaken for a
-    # signed, centrally-attested release channel by any downstream consumer
-    # (e.g. an apt/dnf repository publisher) until that issue is resolved.
+    # packages carry no centralized provenance attestation beyond the
+    # per-target SHA-256 manifest verified above, and only the RPMs are signed
+    # (workflow job sign-client-rpms). This is a stage-only producer -- it
+    # must not be mistaken for a centrally-attested release channel by any
+    # downstream consumer (e.g. an apt/dnf repository publisher) until that
+    # issue is resolved.
     SIGNING_STATUS_DIR="$(mktemp -d "${TMPDIR:-/tmp}/terraphim-client-signing-status.XXXXXX")"
     trap 'rm -rf "$SIGNING_STATUS_DIR"' EXIT
-    SIGNING_STATUS_FILE="$SIGNING_STATUS_DIR/DEB-RPM-PACKAGES-UNSIGNED-STAGE-ONLY.txt"
+    SIGNING_STATUS_FILE="$SIGNING_STATUS_DIR/DEB-RPM-PACKAGES-STAGE-ONLY.txt"
     cat > "$SIGNING_STATUS_FILE" <<EOF
-terraphim-clients DEB/RPM managed packages: UNSIGNED, STAGE-ONLY
+terraphim-clients DEB/RPM managed packages: STAGE-ONLY
 
 version: ${MANAGED_VERSION}
 
-These DEB and RPM packages are produced by an automated CI producer. They
-carry no package-manager signature (no dpkg-sig/debsigs, no rpm --addsign,
-no detached GPG signature) and no centralized provenance attestation beyond
-the per-target SHA-256 manifest verified against the staged bytes by this
-release-assembly step.
+These DEB and RPM packages are produced by an automated CI producer. The
+release workflow signs the RPMs. The public key is
+.github/release-signing/rpm-signing-public-key.asc in the source repository.
+The DEBs carry no package signature. Neither has a centralized provenance
+attestation beyond the per-target SHA-256 manifest verified against the
+staged bytes by this release-assembly step.
 
-status: unsigned
+status: rpm-signed deb-unsigned
 promotion: blocked
 promotion_blocked_until: https://github.com/terraphim/terraphim-ai/issues/3336
 
@@ -353,8 +355,8 @@ Public promotion of these packages -- publishing them to an apt/dnf/yum
 repository, a Homebrew tap, or any other package index advertised to end
 users as an official terraphim-clients source -- is BLOCKED until central
 signing, checksum, and provenance review is complete (issue #3336). Do not
-promote, mirror, or advertise these DEB/RPM files as a signed,
-centrally-attested release channel until that issue is resolved.
+promote, mirror, or advertise these DEB/RPM files as a centrally-attested
+release channel until that issue is resolved.
 EOF
     register_file "$SIGNING_STATUS_FILE"
     MANAGED_FILES+=("$SIGNING_STATUS_FILE")

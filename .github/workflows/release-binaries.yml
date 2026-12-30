@@ -194,9 +194,13 @@ jobs:
           # binutils (readelf), rustup on PATH. On the release-macos runner
           # (Apple Silicon): rustup on PATH, Rosetta (provisioned by a
           # guarded step below for the x86_64 lane).
+          # cross, because Cross.toml gives this target an image with an old
+          # glibc. A host build needs the glibc of the host (2.39 in 3.1.3)
+          # and does not start on older systems, and installed programs up to
+          # 3.1.3 always update to this build (terraphim-clients#717).
           - os: [self-hosted, Linux, X64, release-linux]
             target: x86_64-unknown-linux-gnu
-            use_cross: false
+            use_cross: true
           - os: [self-hosted, Linux, X64, release-linux]
             target: x86_64-unknown-linux-musl
             use_cross: true
@@ -336,6 +340,19 @@ jobs:
             reported="$(printf '%s\n' "$output" | tail -n1 | awk '{print $NF}')"
             [ "$reported" = "$VERSION" ] || { echo "$binary reported $reported, expected $VERSION" >&2; exit 1; }
           done
+      - name: Start the GNU binaries on the oldest supported glibc
+        # Rocky Linux 8 has glibc 2.28. The loader refuses a binary that needs
+        # a newer one before main runs.
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for binary in terraphim-agent terraphim-cli terraphim-grep; do
+            docker run --rm --network none \
+              -v "$PWD/target/x86_64-unknown-linux-gnu/release/$binary:/$binary:ro" \
+              rockylinux:8@sha256:bb506c7fb739275cb4af329f8ff21c558af43b4398bf1bb3d93ae417dac92732 \
+              "/$binary" --version
+          done
       - name: Collect canonical binaries without byte mutation
         shell: bash
         run: |
@@ -404,8 +421,8 @@ jobs:
       contents: read
     env:
       SOURCE_DATE_EPOCH: ${{ needs.preflight.outputs.source_date_epoch }}
-      # The RPMs are unsigned, and Fedora 45 and later refuse them in
-      # `rpm -Uvh`. Unpin this when the RPMs are signed.
+      # The RPMs of this job are not signed yet, and Fedora 45 and later
+      # refuse them in `rpm -Uvh`. The job sign-client-rpms signs them.
       RPM_LIFECYCLE_IMAGE: fedora:44@sha256:15da97ed9aa94dd3d92c3925eb89520f6c80e07ea7ee24cba848d1f8b6912b3e
     # Fail closed: package only the final canonical Linux stage, and only for
     # the stable-version channel supported by the managed-package contract.
@@ -524,6 +541,57 @@ jobs:
         with:
           name: client-managed-packages-${{ matrix.target }}
           path: client-managed-packages/${{ matrix.target }}/*
+          if-no-files-found: error
+          overwrite: false
+
+  # The package job downloads external tools, so it must not see a secret.
+  # This job gets its finished packages, builds nothing, and signs the RPMs.
+  sign-client-rpms:
+    name: Sign client RPMs
+    needs: [preflight, build-client-packages]
+    if: >-
+      always() && !cancelled() &&
+      needs.build-client-packages.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    environment: tsm-production-release
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.preflight.outputs.source_sha }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: client-managed-packages-*
+          path: packages
+      - name: Install rpmsign
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends rpm
+          command -v rpmsign
+      - name: Sign the RPMs of both targets
+        env:
+          RPM_SIGNING_KEY: ${{ secrets.RPM_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            bash .github/scripts/nfpm/sign-client-rpms.sh \
+              --packages "packages/client-managed-packages-$target" \
+              --public-key .github/release-signing/rpm-signing-public-key.asc
+          done
+      - name: Install the signed RPMs on a system that refuses unsigned ones
+        run: |
+          set -euo pipefail
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            bash .github/scripts/nfpm/check-signed-rpms.sh \
+              "packages/client-managed-packages-$target" \
+              .github/release-signing/rpm-signing-public-key.asc
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: signed-client-managed-packages
+          path: packages/*
           if-no-files-found: error
           overwrite: false
 
@@ -693,7 +761,7 @@ jobs:
 
   seal-release-stage:
     name: Validate and seal immutable release stage
-    needs: [preflight, build-binaries, stage-canonical-linux, build-client-packages, sign-and-notarize-macos]
+    needs: [preflight, build-binaries, stage-canonical-linux, build-client-packages, sign-client-rpms, sign-and-notarize-macos]
     # Managed packages may be skipped only when their stable-version gate is
     # out of scope. A real packaging failure always blocks the sealed stage.
     if: >-
@@ -702,6 +770,7 @@ jobs:
       needs.build-binaries.result == 'success' &&
       needs.stage-canonical-linux.result == 'success' &&
       (needs.build-client-packages.result == 'success' || needs.build-client-packages.result == 'skipped') &&
+      needs.sign-client-rpms.result == needs.build-client-packages.result &&
       needs.sign-and-notarize-macos.result == 'success'
     runs-on: ubuntu-latest
     permissions:
@@ -741,13 +810,8 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         if: needs.build-client-packages.result == 'success'
         with:
-          name: client-managed-packages-x86_64-unknown-linux-musl
-          path: client-managed-staging/client-managed-packages-x86_64-unknown-linux-musl
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        if: needs.build-client-packages.result == 'success'
-        with:
-          name: client-managed-packages-aarch64-unknown-linux-musl
-          path: client-managed-staging/client-managed-packages-aarch64-unknown-linux-musl
+          name: signed-client-managed-packages
+          path: client-managed-staging
       - name: Create deterministic archives and exact asset enumeration
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
@@ -797,7 +861,7 @@ jobs:
           while read -r archive; do
             scripts/validate-release-archive.py "$VERSION" "release-assets/$archive"
           done < expected-assets.txt
-      - name: Assemble unsigned managed packages into a separate stage-only inventory
+      - name: Assemble managed packages into a separate stage-only inventory
         shell: bash
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
