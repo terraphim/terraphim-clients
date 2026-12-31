@@ -1,9 +1,13 @@
 //! `terraphim-agent librarian`: change a layer through proposals, a gate and human decisions.
 //!
-//! The gate, the decisions and the store are [`terraphim_librarian`]. The source text and the
-//! checks that depend on it belong to a host program, which this command starts and asks over
-//! stdin and stdout, one JSON value per line. The host's first line gives the units; after that
-//! each layer sent gets one reply. No model is called and no agent service is started.
+//! The external-host actions start a host program, which holds the source text and its checks,
+//! and ask it over stdin and stdout, one JSON value per line. The host's first line gives the
+//! units; after that each layer sent gets one reply. `news` is a host built in to this binary on
+//! Unix.
+//! No model is called and no agent service is started.
+
+#[path = "audit.rs"]
+mod audit;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,17 +15,18 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use clap::{Args as ClapArgs, Subcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(unix)]
+use terraphim_agent::librarian::news::{self, NewsArgs};
+use terraphim_agent::librarian::{self, LibrarianHost, load, open};
 use terraphim_librarian::model::{Concept, LayerData};
 use terraphim_librarian::proposal::NO_REVISION;
-use terraphim_librarian::{
-    Applied, Layer, Proposal, ProposalFile, Report, Row, RunDir, Sources, Store, run,
-};
+use terraphim_librarian::{Layer, Proposal, Report, Sources, Store};
 
-use crate::robot::{ResponseMeta, RobotResponse};
+use crate::robot::{ExitCode, ResponseMeta, RobotResponse};
 use crate::robot_dispatch::{classify_error, emit_robot_error_and_exit};
 use crate::{CommandOutputConfig, OutputFormat, print_json_output, resolve_output_config};
 
@@ -29,16 +34,24 @@ use crate::{CommandOutputConfig, OutputFormat, print_json_output, resolve_output
 pub(crate) struct Args {
     /// Program that holds the source text and its checks; it is run as `HOST host SOURCES`
     #[arg(long)]
-    host: PathBuf,
+    host: Option<PathBuf>,
     /// Folder of the sources, passed to the host
     #[arg(long)]
-    sources: PathBuf,
+    sources: Option<PathBuf>,
     #[command(subcommand)]
     action: Action,
 }
 
 #[derive(Debug, Subcommand)]
 enum Action {
+    /// Audit a stored revision against current sources without writing to the store
+    Audit {
+        store: PathBuf,
+        revision: String,
+        /// Compare with another revision against the same sources
+        #[arg(long)]
+        since: Option<String>,
+    },
     /// Write the host's candidates for proposals against the current layer
     Harvest { store: PathBuf, run: PathBuf },
     /// Check every proposal by machine and write gate.json
@@ -55,6 +68,9 @@ enum Action {
         proposals: PathBuf,
         run: PathBuf,
     },
+    /// Propose, check and apply vocabulary changes drawn from public news
+    #[cfg(unix)]
+    News(Box<NewsArgs>),
 }
 
 #[derive(Deserialize)]
@@ -66,6 +82,8 @@ struct Unit {
 /// The host's first line.
 #[derive(Deserialize)]
 struct Hello {
+    #[serde(default)]
+    audit: serde_json::Value,
     units: BTreeMap<String, Unit>,
     public: BTreeSet<String>,
     /// The sha of the judge prompt for an operation that `prompts` does not name.
@@ -148,11 +166,6 @@ impl Host {
         pipes.1.read_line(&mut line)?;
         serde_json::from_str(&line).with_context(|| format!("the host gave no {what} reply"))
     }
-
-    fn prompt_sha(&self, p: &Proposal) -> Option<String> {
-        let sha = self.hello.prompts.get(p.op_name());
-        Some(sha.unwrap_or(&self.hello.prompt).clone())
-    }
 }
 
 impl Drop for Host {
@@ -190,13 +203,11 @@ impl Sources for Host {
     }
 }
 
-fn load(path: &Path) -> Result<ProposalFile> {
-    let text = std::fs::read_to_string(path).with_context(|| path.display().to_string())?;
-    ProposalFile::parse(&text).map_err(|e| anyhow!("{e}"))
-}
-
-fn open(path: &Path) -> Result<RunDir> {
-    RunDir::open(path).map_err(|e| anyhow!(e))
+impl LibrarianHost for Host {
+    fn prompt_sha(&self, p: &Proposal) -> Option<String> {
+        let sha = self.hello.prompts.get(p.op_name());
+        Some(sha.unwrap_or(&self.hello.prompt).clone())
+    }
 }
 
 fn harvest(host: &Host, store: &Path, run: &Path) -> Result<Value> {
@@ -218,96 +229,6 @@ fn harvest(host: &Host, store: &Path, run: &Path) -> Result<Value> {
     Ok(json!({ "base_rev": head, "candidates": by }))
 }
 
-fn gate(host: &Host, store: &Path, proposals: &Path, run: &Path) -> Result<Value> {
-    let file = load(proposals)?;
-    let (head, layer) = Store::open(store).load_head()?;
-    let head = head.as_deref().unwrap_or(NO_REVISION);
-    if file.base_rev != head {
-        bail!(
-            "stale: the proposals were written against {}, HEAD is {head}",
-            file.base_rev
-        );
-    }
-    let report = terraphim_librarian::gate(&file, &layer, head, host);
-    for p in &file.proposals {
-        let r = &report.proposals[&p.id];
-        let notes: Vec<&str> = r
-            .reasons
-            .iter()
-            .chain(&r.human)
-            .map(String::as_str)
-            .collect();
-        let word = if r.clean { "clean" } else { "REFUSED" };
-        host.reply.line(format_args!(
-            "{word}\t{}\t{}\t{}",
-            p.id,
-            p.op_name(),
-            notes.join(" | ")
-        ));
-    }
-    let clean = report.proposals.values().filter(|r| r.clean).count();
-    let combined = match report.combined.as_slice() {
-        [] => "none".to_string(),
-        lines => lines.join(" | "),
-    };
-    host.reply.line(format_args!(
-        "clean {clean} of {}; base alarms {}; alarms only in combination: {combined}",
-        file.proposals.len(),
-        report.base_alarms.len()
-    ));
-    open(run)?.write_gate(&report).map_err(|e| anyhow!(e))?;
-    Ok(serde_json::to_value(&report)?)
-}
-
-/// The state of every proposal, reported, with the human queue written.
-fn states(host: &Host, file: &ProposalFile, dir: &RunDir) -> Result<Value, String> {
-    let gate = dir.gate()?;
-    let rows = run::states_by(file, gate.as_ref(), &dir.verdicts()?, &dir.human()?, &|p| {
-        host.prompt_sha(p)
-    })?;
-    for r in &rows {
-        host.reply.line(format_args!(
-            "{}\t{}\t{}",
-            r.state.as_str(),
-            r.proposal.id,
-            r.proposal.op_name()
-        ));
-    }
-    let counts = run::counts(&rows);
-    let counts: Vec<String> = counts.iter().map(|(k, v)| format!("{k}={v}")).collect();
-    host.reply
-        .line(format_args!("states {}", counts.join("  ")));
-    run::write_queue(dir, &rows)?;
-    let row = |r: &Row| json!({ "id": r.proposal.id, "op": r.proposal.op_name(), "state": r.state.as_str() });
-    Ok(rows.iter().map(row).collect())
-}
-
-fn apply(host: &Host, store: &Path, proposals: &Path, run: &Path) -> Result<Value> {
-    let file = load(proposals)?;
-    let dir = open(run)?;
-    let states = states(host, &file, &dir).map_err(|e| anyhow!(e))?;
-    let at = jiff::Timestamp::now()
-        .strftime("%Y-%m-%dT%H:%M:%SZ")
-        .to_string();
-    let prompt = |p: &Proposal| host.prompt_sha(p);
-    match run::apply_by(&Store::open(store), &file, &dir, &prompt, host, &at) {
-        Ok(Applied::Nothing) => {
-            host.reply
-                .line(format_args!("nothing approved; the layer is unchanged"));
-            Ok(json!({ "states": states, "applied": [], "from": null, "to": null }))
-        }
-        Ok(Applied::Committed { from, to, ids }) => {
-            host.reply.line(format_args!(
-                "applied {}: revision {} -> {to}",
-                ids.len(),
-                from.as_deref().unwrap_or(NO_REVISION)
-            ));
-            Ok(json!({ "states": states, "applied": ids, "from": from, "to": to }))
-        }
-        Err(e) => bail!(e),
-    }
-}
-
 /// Run one action. A failure ends the process with the error contract of the other commands.
 pub(crate) fn run(args: &Args, server: bool, robot: bool, format: &OutputFormat) -> Result<()> {
     let reply = Reply {
@@ -318,7 +239,7 @@ pub(crate) fn run(args: &Args, server: bool, robot: bool, format: &OutputFormat)
     let done = if server {
         Err(anyhow!("librarian uses a local store"))
     } else {
-        act(args, reply.clone())
+        built_in(&args.action, &reply).unwrap_or_else(|| act(args, reply.clone()))
     };
     let data = done.unwrap_or_else(|e| reply.fail(&e));
     if reply.output.is_machine_readable() {
@@ -328,24 +249,63 @@ pub(crate) fn run(args: &Args, server: bool, robot: bool, format: &OutputFormat)
     Ok(())
 }
 
+/// Run an action whose host is part of this binary. `None` means an external host is needed.
+#[cfg(unix)]
+fn built_in(action: &Action, reply: &Reply) -> Option<Result<Value>> {
+    let Action::News(news) = action else {
+        return None;
+    };
+    let done = news::run(news, &|text| reply.line(text));
+    Some(done.map_err(|e| news_failure(reply, e)))
+}
+
+/// No host is built in off Unix.
+#[cfg(not(unix))]
+fn built_in(_: &Action, _: &Reply) -> Option<Result<Value>> {
+    None
+}
+
+/// A `news` failure keeps the message and exit status 1 that its callers already read.
+#[cfg(unix)]
+fn news_failure(reply: &Reply, error: anyhow::Error) -> anyhow::Error {
+    if reply.output.is_machine_readable() {
+        return error;
+    }
+    eprintln!("news-librarian: {error:#}");
+    std::process::exit(ExitCode::ErrorGeneral.code().into())
+}
+
 fn act(args: &Args, reply: Reply) -> Result<Value> {
-    let host = Host::start(&args.host, &args.sources, reply)?;
+    let (Some(program), Some(sources)) = (&args.host, &args.sources) else {
+        let error = anyhow!("external librarian actions need --host and --sources");
+        emit_robot_error_and_exit(&error, ExitCode::ErrorUsage, reply.robot, &reply.format)
+    };
+    let host = Host::start(program, sources, reply.clone())?;
+    let say = |text: std::fmt::Arguments<'_>| reply.line(text);
     match &args.action {
+        Action::Audit {
+            store,
+            revision,
+            since,
+        } => audit::run(&host, &Store::open(store), revision, since.as_deref()),
         Action::Harvest { store, run } => harvest(&host, store, run),
         Action::Gate {
             store,
             proposals,
             run,
-        } => gate(&host, store, proposals, run),
+        } => librarian::gate(&host, &say, store, proposals, run, &|| Ok(())),
         Action::Status { proposals, run } => {
             let file = load(proposals)?;
-            let states = states(&host, &file, &open(run)?).map_err(|e| anyhow!(e))?;
+            let states =
+                librarian::states(&host, &say, &file, &open(run)?).map_err(|e| anyhow!(e))?;
             Ok(json!({ "states": states }))
         }
         Action::Apply {
             store,
             proposals,
             run,
-        } => apply(&host, store, proposals, run),
+        } => librarian::apply(&host, &say, store, proposals, run),
+        #[cfg(unix)]
+        Action::News(_) => unreachable!("news has its own host"),
     }
 }

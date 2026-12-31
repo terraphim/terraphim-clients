@@ -716,10 +716,6 @@ fn aider_desk_booking_projects_stay_distinct_cold_and_warm() -> Result<()> {
 /// content, tool input, cold output, warm output, or sessions.json.
 #[test]
 fn persistent_cache_redacts_encoded_prefixes_cold_and_warm() -> Result<()> {
-    let root = create_hermetic_root()?;
-    let cache_dir = root.join("session-cache");
-    let projects = root.join("home").join(".claude").join("projects");
-    std::fs::create_dir_all(&projects)?;
     let openai = format!("sk-{}", "O".repeat(30));
     let anthropic = format!("sk-ant-api03-{}", "A".repeat(30));
     let slack = format!("xoxb-{}", "S".repeat(30));
@@ -850,109 +846,162 @@ fn persistent_cache_redacts_encoded_prefixes_cold_and_warm() -> Result<()> {
                 .map(|(label, input, secret)| (label.clone(), input.clone(), secret.as_str())),
         )
         .collect();
-    let mut lines = Vec::new();
-    for (index, (label, prefixed, _)) in cases.iter().enumerate() {
-        let content = format!(
-            "{prefixed} bypass-{label} desk-booking-system-frontend-v2 desk-booking-system-frontend-v3 task-booking-system-frontend-v2 risk-assessment-report-long-name app-sk-translations-module-version-two task-sk-ant-notes-v1 desk-booking-system-frontend_v2 task-or-bug-triage-list-2026 risk-or-reward-analysis-notes desk-or-chair-allocation-plan risk-lf-line-endings-cleanup-notes task-internationalisation-notes-v2 risk-characterisation-summary-v2 desk-booking-reconfigurability-v2 task-for-desk-sk-rollout-plan-v2"
-        );
-        lines.push(serde_json::to_string(&serde_json::json!({
-            "type": "user",
-            "uuid": format!("u{index}"),
-            "sessionId": "s1",
-            "timestamp": "2026-01-01T00:00:00Z",
-            "message": {"role": "user", "content": content},
-        }))?);
-        lines.push(serde_json::to_string(&serde_json::json!({
-            "type": "assistant",
-            "uuid": format!("a{index}"),
-            "sessionId": "s1",
-            "timestamp": "2026-01-01T00:00:01Z",
-            "message": {"role": "assistant", "content": [{
-                "type": "tool_use",
-                "id": format!("toolu_{index}"),
-                "name": "Bash",
-                "input": {"command": format!("printf '%s' '{prefixed}'")},
-            }]},
-        }))?);
-    }
-    std::fs::write(projects.join("s1.jsonl"), format!("{}\n", lines.join("\n")))?;
+    let phrases = [
+        "desk-booking-system-frontend-v2",
+        "desk-booking-system-frontend-v3",
+        "task-booking-system-frontend-v2",
+        "risk-assessment-report-long-name",
+        "app-sk-translations-module-version-two",
+        "task-sk-ant-notes-v1",
+        "desk-booking-system-frontend_v2",
+        "task-or-bug-triage-list-2026",
+        "risk-or-reward-analysis-notes",
+        "desk-or-chair-allocation-plan",
+        "risk-lf-line-endings-cleanup-notes",
+        "task-internationalisation-notes-v2",
+        "risk-characterisation-summary-v2",
+        "desk-booking-reconfigurability-v2",
+        "task-for-desk-sk-rollout-plan-v2",
+    ];
+    // Each key recurs under many prefixes. Scan the full output once per distinct key.
+    let keys: std::collections::HashSet<_> = cases.iter().map(|(_, _, key)| *key).collect();
+    // Search caps results at 50 and previews only the first matching message
+    // per session. Give every case a session and every batch a fresh cache.
+    // Keep three complete sets of 16 keys together.
 
-    let cache_file = cache_dir.join("sessions.json");
-    for label in ["cold", "warm"] {
-        for (case_label, _, sentinel) in &cases {
-            let query = format!("bypass-{case_label}");
+    for (number, batch) in cases.chunks(48).enumerate() {
+        let root = create_hermetic_root()?;
+        let cache_dir = root.join("session-cache");
+        let projects = root.join("home").join(".claude").join("projects");
+        std::fs::create_dir_all(&projects)?;
+        // Previews show only 100 characters. Rotate the first phrase so each
+        // appears in search output while every message contains all of them.
+        let mut neighbours = phrases;
+        let mut expected_text = Vec::new();
+        for (index, (case_label, prefixed, _)) in batch.iter().enumerate() {
+            let id = format!("s{index}");
+            let marker = format!("bypass-{index}");
+            let text = format!("{marker} {} bypass-{case_label}", neighbours.join(" "));
+            let content = format!("{prefixed} {text}");
+            expected_text.push((format!("{marker} {}", neighbours[0]), text));
+            neighbours.rotate_left(1);
+            let user = serde_json::json!({
+                "type": "user",
+                "uuid": format!("u{index}"),
+                "sessionId": id,
+                "timestamp": "2026-01-01T00:00:00Z",
+                "message": {"role": "user", "content": content},
+            });
+            let assistant = serde_json::json!({
+                "type": "assistant",
+                "uuid": format!("a{index}"),
+                "sessionId": id,
+                "timestamp": "2026-01-01T00:00:01Z",
+                "message": {"role": "assistant", "content": [{
+                    "type": "tool_use",
+                    "id": format!("toolu_{index}"),
+                    "name": "Bash",
+                    "input": {"command": format!("printf '%s' '{prefixed}'")},
+                }]},
+            });
+            std::fs::write(
+                projects.join(format!("{id}.jsonl")),
+                format!("{user}\n{assistant}\n"),
+            )?;
+        }
+
+        let cache_file = cache_dir.join("sessions.json");
+        let expected = batch.len();
+        for label in ["cold", "warm"] {
             let (stdout, _stderr, code) = run_with_cache(
                 &root,
                 &cache_dir,
-                &["--robot", "sessions", "search", &query],
+                &[
+                    "--robot",
+                    "sessions",
+                    "search",
+                    "bypass-",
+                    "--limit",
+                    &expected.to_string(),
+                ],
             )?;
-            assert_eq!(code, 0, "{label}/{case_label}: search should succeed");
-            assert_eq!(
-                parse_json(&stdout)?["total"],
-                1,
-                "{label}/{case_label}: one session"
-            );
-            assert!(
-                !stdout.contains(sentinel),
-                "{label}/{case_label}: raw key must not reach search output"
-            );
+            assert_eq!(code, 0, "{label}: search should succeed");
+            let output = parse_json(&stdout)?;
+            assert_eq!(output["total"], expected, "{label}: matching sessions");
+            let previews: std::collections::HashSet<_> = output["sessions"]
+                .as_array()
+                .expect("session results")
+                .iter()
+                .map(|session| session["preview"].as_str().expect("matching preview"))
+                .collect();
+            let persisted = std::fs::read_to_string(&cache_file)?;
+            for ((case_label, _, _), (visible, full)) in batch.iter().zip(&expected_text) {
+                assert!(
+                    previews.iter().any(|preview| preview.contains(visible)),
+                    "{label}/{case_label}: missing {visible}"
+                );
+                assert!(
+                    persisted.contains(full),
+                    "{label}/{case_label}: missing neighbouring text"
+                );
+            }
+            for sentinel in &keys {
+                assert!(
+                    !stdout.contains(sentinel),
+                    "{label}: raw key must not reach search output"
+                );
+                assert!(
+                    !persisted.contains(sentinel),
+                    "{label}: raw key must not be persisted"
+                );
+            }
+            assert!(persisted.contains("OPENAI_KEY_REDACTED"));
+            assert!(persisted.contains("ANTHROPIC_KEY_REDACTED"));
+            assert!(persisted.contains("SLACK_TOKEN_REDACTED"));
+
+            // Text beside a key must also stay searchable by its own words.
+            // Two phrases per batch cover all phrases, and each search must
+            // find every case of the batch. The name of the last case is not
+            // part of another name, so it finds one session.
+            let (last_case, _, _) = batch.last().expect("a batch has cases");
+            let last_marker = format!("bypass-{last_case}");
+            for (query, hits) in [
+                (phrases[2 * number % phrases.len()], expected),
+                (phrases[(2 * number + 1) % phrases.len()], expected),
+                (last_marker.as_str(), 1),
+            ] {
+                let (stdout, _stderr, code) = run_with_cache(
+                    &root,
+                    &cache_dir,
+                    &[
+                        "--robot",
+                        "sessions",
+                        "search",
+                        query,
+                        "--limit",
+                        &expected.to_string(),
+                    ],
+                )?;
+                assert_eq!(code, 0, "{label}: search for {query}");
+                let output = parse_json(&stdout)?;
+                assert_eq!(output["total"], hits, "{label}: sessions with {query}");
+                let found = output["sessions"].as_array().expect("session results");
+                assert_eq!(found.len(), hits, "{label}: listed sessions with {query}");
+                // The search falls back to single words when no message holds
+                // the query. Only a message that holds it gives a preview.
+                assert!(
+                    found.iter().all(|session| session["preview"].is_string()),
+                    "{label}: every session holds {query} unchanged"
+                );
+                for sentinel in &keys {
+                    assert!(
+                        !stdout.contains(sentinel),
+                        "{label}/{query}: raw key must not reach search output"
+                    );
+                }
+            }
         }
-        for ordinary in [
-            "desk-booking-system-frontend-v2",
-            "desk-booking-system-frontend-v3",
-            "task-booking-system-frontend-v2",
-            "risk-assessment-report-long-name",
-            "app-sk-translations-module-version-two",
-            "task-sk-ant-notes-v1",
-            "desk-booking-system-frontend_v2",
-            "task-or-bug-triage-list-2026",
-            "risk-or-reward-analysis-notes",
-            "desk-or-chair-allocation-plan",
-            "risk-lf-line-endings-cleanup-notes",
-            "task-internationalisation-notes-v2",
-            "risk-characterisation-summary-v2",
-            "desk-booking-reconfigurability-v2",
-            "task-for-desk-sk-rollout-plan-v2",
-        ] {
-            let (stdout, _stderr, code) = run_with_cache(
-                &root,
-                &cache_dir,
-                &["--robot", "sessions", "search", ordinary],
-            )?;
-            assert_eq!(code, 0, "{label}: search for {ordinary}");
-            assert_eq!(parse_json(&stdout)?["total"], 1, "{label}: {ordinary}");
-            assert!(stdout.contains(ordinary), "{label}: {ordinary}");
-        }
-        let persisted = std::fs::read_to_string(&cache_file)?;
-        for (_, _, sentinel) in &cases {
-            assert!(
-                !persisted.contains(sentinel),
-                "{label}: raw key must not be persisted"
-            );
-        }
-        assert!(persisted.contains("OPENAI_KEY_REDACTED"));
-        assert!(persisted.contains("ANTHROPIC_KEY_REDACTED"));
-        assert!(persisted.contains("SLACK_TOKEN_REDACTED"));
-        assert!(persisted.contains("desk-booking-system-frontend-v2"));
-        for ordinary in [
-            "desk-booking-system-frontend-v2",
-            "desk-booking-system-frontend-v3",
-            "task-booking-system-frontend-v2",
-            "risk-assessment-report-long-name",
-            "app-sk-translations-module-version-two",
-            "task-sk-ant-notes-v1",
-            "desk-booking-system-frontend_v2",
-            "task-or-bug-triage-list-2026",
-            "risk-or-reward-analysis-notes",
-            "desk-or-chair-allocation-plan",
-            "risk-lf-line-endings-cleanup-notes",
-            "task-internationalisation-notes-v2",
-            "risk-characterisation-summary-v2",
-            "desk-booking-reconfigurability-v2",
-            "task-for-desk-sk-rollout-plan-v2",
-        ] {
-            assert!(persisted.contains(ordinary), "{label}: {ordinary}");
-        }
+        std::fs::remove_dir_all(root)?;
     }
     Ok(())
 }

@@ -40,6 +40,8 @@ mod passages;
 pub mod path_guard;
 pub mod question;
 pub mod rlm_context;
+#[cfg(feature = "code-search")]
+pub mod rule_check;
 pub mod signatures;
 pub mod sufficiency_judge;
 
@@ -186,6 +188,7 @@ impl TerraphimGrep {
     /// while still bounding latency and cost.
     ///
     /// Override via the `TERRAPHIM_GREP_MAX_TOKENS` environment variable.
+    #[cfg(feature = "llm")]
     fn rlm_max_tokens() -> u32 {
         let raw = std::env::var("TERRAPHIM_GREP_MAX_TOKENS").ok();
         Self::rlm_max_tokens_from(raw.as_deref())
@@ -198,6 +201,7 @@ impl TerraphimGrep {
     /// serial_test, so a test that set `TERRAPHIM_GREP_MAX_TOKENS` raced with
     /// the fff-search and libgit2 readers in the same binary
     /// (terraphim-clients#373, #440).
+    #[cfg(feature = "llm")]
     fn rlm_max_tokens_from(raw: Option<&str>) -> u32 {
         raw.and_then(|value| value.parse().ok())
             .filter(|&tokens| tokens > 0)
@@ -1119,6 +1123,7 @@ mod tests {
     /// process environment is `unsafe` and races with the other tests in this
     /// binary (there is no serial_test in this crate). Refs #440, #373.
     #[test]
+    #[cfg(feature = "llm")]
     fn rlm_max_tokens_parses_without_touching_the_environment() {
         assert_eq!(
             TerraphimGrep::rlm_max_tokens_from(None),
@@ -1155,6 +1160,7 @@ mod tests {
     /// The env-backed accessor still returns a usable cap, whatever the
     /// environment happens to hold.
     #[test]
+    #[cfg(feature = "llm")]
     fn rlm_max_tokens_is_positive() {
         assert!(TerraphimGrep::rlm_max_tokens() > 0);
     }

@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Enable once per clone: git config core.hooksPath .githooks
+# Git skips a hook that is not executable: see
+# docs/engineering/synthetic-time-testing.md
+set -euo pipefail
+exec bash "$(git rev-parse --show-toplevel)/scripts/ci/check-test-sleeps.sh"

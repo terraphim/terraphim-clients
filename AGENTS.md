@@ -21,8 +21,19 @@ workspace. They are enforced at code-review and CI time.
   the underlying failure or delete the test. A skipped test is a lie.
 - **No timeout flag for cargo/make on macOS.** macOS does not have GNU
   `timeout`; rely on Rust's own test harness and CI walls instead.
-- **Never overwrite `.env` files.** Use `op inject` or `op run --no-masking`
-  to compose secrets at runtime.
+- **Never overwrite `.env` files.** 1Password secrets are used only through
+  `op inject` into memory: run `bash scripts/op-inject-memory.sh` as described in
+  `docs/engineering/1password-secrets.md`. Every other `op` subcommand is
+  forbidden for reads, and items are never listed or bulk-read. The one write
+  exception is "Writing new secrets" in that document: a single interactive
+  `op item create` or `op item edit` on the owner's Mac, announced in chat
+  first and approved by the owner. Service accounts stay read-only. The guard reads
+  shell text and is a safety net, not a security boundary: this rule applies
+  whether or not the guard catches a breach.
+- **Events first, synthetic time second.** Never sleep to synchronise a test;
+  wait for the event. When time is the subject, inject a clock
+  (`terraphim_clock`, or `tokio::time` paused time). CI rejects new test
+  sleeps. See `docs/engineering/synthetic-time-testing.md`.
 - **Never increase test timeouts to make a flaky test pass.** Diagnose the
   root cause. The only acceptable exception is integration tests against an
   LLM or similarly slow external service.

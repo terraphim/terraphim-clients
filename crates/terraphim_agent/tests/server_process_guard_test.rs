@@ -3,10 +3,13 @@
 #![cfg(target_os = "linux")]
 
 use serial_test::serial;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Ipv4Addr, TcpListener};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 mod support;
 use support::binary::{server_binary_path, skip_without_server};
@@ -68,16 +71,11 @@ fn drop_stops_and_reaps_server() {
 fn leader_exit_is_observed_without_reaping_before_drop() {
     let mut command = Command::new("/bin/sh");
     command.args(["-c", "exit 23"]);
-    let mut server = ServerProcessGuard::spawn(&mut command).expect("start short-lived leader");
+    let server = ServerProcessGuard::spawn(&mut command).expect("start short-lived leader");
     let pid = server.id();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let status = loop {
-        if let Some(status) = server.try_wait().expect("poll leader without reaping") {
-            break status;
-        }
-        assert!(Instant::now() < deadline, "leader did not exit");
-        thread::sleep(Duration::from_millis(10));
-    };
+    let status = server
+        .wait_exit(Duration::from_secs(5))
+        .expect("leader did not exit");
 
     assert_eq!(status.code(), Some(23));
     let proc_status = std::fs::read_to_string(format!("/proc/{pid}/status"))
@@ -89,6 +87,39 @@ fn leader_exit_is_observed_without_reaping_before_drop() {
 
     drop(server);
     assert_process_reaped(pid);
+}
+
+/// A health answer that arrives after the start-up guard is not readiness.
+#[test]
+#[serial]
+fn readiness_guard_bounds_a_stalled_health_probe() {
+    const GUARD: Duration = Duration::from_secs(1);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind loopback listener");
+    let port = listener.local_addr().expect("listener address").port();
+    let (requested, request) = mpsc::channel();
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept health probe");
+        let mut buffer = [0u8; 1024];
+        assert!(stream.read(&mut buffer).expect("read health probe") > 0);
+        requested.send(()).expect("report health probe");
+        // Withhold the answer until the prober hangs up, or for a whole guard
+        // since the connection was accepted. Either way it is then too late.
+        stream
+            .set_read_timeout(Some(GUARD))
+            .expect("bound the withheld answer");
+        let _ = stream.read(&mut buffer);
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    });
+    // A real leader that stays alive: `cat` blocks on the pipe it is given.
+    let mut command = Command::new("cat");
+    command.stdin(Stdio::piped());
+
+    let error = ServerProcessGuard::spawn_ready(&mut command, port, GUARD)
+        .err()
+        .expect("a late health answer must not count as ready");
+
+    assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+    request.try_recv().expect("the listener saw the probe");
 }
 
 #[test]

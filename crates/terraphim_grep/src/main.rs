@@ -131,6 +131,14 @@ struct Args {
 
     #[arg(long, help = "KG directory for persisting learned concepts")]
     kg_path: Option<PathBuf>,
+
+    /// Check a rule over the tree given by --paths (default: current directory).
+    #[arg(long, value_name = "FILE", conflicts_with_all = [
+        "query", "folder", "role", "thesaurus", "role_config", "kg_path", "context",
+        "max_results", "haystack", "force_rlm", "answer", "files", "search_only",
+        "exact", "json",
+    ])]
+    rule: Option<PathBuf>,
 }
 
 /// Self-update commands. Backed by the shared `terraphim_update` crate
@@ -836,14 +844,6 @@ fn build_llm_for_role(
     terraphim_service::llm::build_llm_from_role(&role)
 }
 
-#[cfg(not(feature = "llm"))]
-fn build_llm_for_role(
-    _role_name: &str,
-    _role_config_path: Option<&std::path::Path>,
-) -> Option<std::sync::Arc<()>> {
-    None
-}
-
 /// Construct a minimal `Role` from environment variables. Returns `None` when no LLM
 /// credentials are visible -- the CLI then runs in search-only mode.
 #[cfg(feature = "llm")]
@@ -891,6 +891,43 @@ fn role_from_env(role_name: &str) -> Option<terraphim_config::Role> {
     Some(role)
 }
 
+/// `--rule`: print what breaks the rule, and fail if anything does.
+#[cfg(feature = "code-search")]
+async fn run_rule(rule: &Path, paths: &[PathBuf]) -> Result<()> {
+    let root = match paths {
+        [] => Path::new("."),
+        [root] => root,
+        _ => anyhow::bail!("--rule checks one root; give a single --paths"),
+    };
+    let report = terraphim_grep::rule_check::check_rule(root, rule).await?;
+    for finding in &report.new {
+        eprintln!(
+            "{}:{}: {}: {}",
+            finding.path, finding.line, report.rule.message, finding.text
+        );
+    }
+    for (count, path, line) in &report.stale {
+        eprintln!("allow-list: stale entry ({count} more than found), remove it: {path}: {line}");
+    }
+    anyhow::ensure!(
+        report.passed(),
+        "{}: FAIL. {}",
+        report.rule.name,
+        report.rule.advice
+    );
+    println!(
+        "{}: ok ({} allow-listed backlog lines)",
+        report.rule.name, report.found
+    );
+    Ok(())
+}
+
+/// Without file search nothing would be found, so refuse rather than pass.
+#[cfg(not(feature = "code-search"))]
+async fn run_rule(_rule: &Path, _paths: &[PathBuf]) -> Result<()> {
+    anyhow::bail!("--rule needs a build with the code-search feature")
+}
+
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -914,6 +951,10 @@ async fn run() -> Result<()> {
         Action::Update(command) => return handle_update_command(command).await,
         Action::Search(args) => args,
     };
+
+    if let Some(rule) = &args.rule {
+        return run_rule(rule, &args.paths).await;
+    }
 
     let query = args
         .query

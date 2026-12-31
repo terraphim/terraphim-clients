@@ -1,0 +1,10 @@
+{
+  "name": "no-test-sleeps",
+  "message": "sleep in test code",
+  "advice": "Wait for the event, or use a synthetic clock; see docs/engineering/synthetic-time-testing.md",
+  "calls": ["sleep", "sleep_until"],
+  "modules": ["thread", "time", "task"],
+  "shell_commands": ["sleep"],
+  "blood_names": ["Clock.Live"],
+  "allowlist": ".ci/test-sleep-allowlist.txt"
+}

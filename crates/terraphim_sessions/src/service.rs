@@ -1470,24 +1470,76 @@ mod import_contract_tests {
         assert_eq!(limited.len(), 2);
     }
 
-    /// TC-IMPORT-04: auto-import is attempted at most once per service
-    /// (verified behaviourally: after the first cache-touching call on an
-    /// empty service the attempted flag is set, so a second call does not
-    /// re-import — observable via statistics remaining stable and the
-    /// flag being consultable through a second service sharing the same
-    /// registry-import side effect is not possible; assert the flag via
-    /// the documented single-attempt contract: two consecutive calls both
-    /// succeed and return the same (empty) session set without error).
+    struct FixtureClaudeConnector(std::path::PathBuf);
+
+    #[async_trait::async_trait]
+    impl crate::connector::SessionConnector for FixtureClaudeConnector {
+        fn source_id(&self) -> &str {
+            crate::connector::NativeClaudeConnector.source_id()
+        }
+
+        fn display_name(&self) -> &str {
+            crate::connector::NativeClaudeConnector.display_name()
+        }
+
+        fn detect(&self) -> ConnectorStatus {
+            ConnectorStatus::Available {
+                path: self.0.clone(),
+                sessions_estimate: None,
+            }
+        }
+
+        fn default_path(&self) -> Option<std::path::PathBuf> {
+            Some(self.0.clone())
+        }
+
+        async fn import(&self, options: &ImportOptions) -> Result<Vec<Session>> {
+            crate::connector::NativeClaudeConnector
+                .import(&options.clone().with_path(self.0.clone()))
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_import_single_attempt_with_empty_fixture() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let connector = FixtureClaudeConnector(tmp.path().to_path_buf());
+        let registry = ConnectorRegistry::with_connectors(vec![Box::new(connector)]);
+        let svc = SessionService::with_registry(registry);
+
+        assert!(svc.list_sessions().await.is_empty());
+        corpus_sessions(tmp.path());
+        assert!(svc.list_sessions().await.is_empty());
+    }
+
+    /// TC-IMPORT-04. Listing again must not import newly added transcripts.
     #[tokio::test]
     async fn auto_import_single_attempt() {
-        // Auto-import reads the real connector default paths; on a dev box
-        // non-empty stores exist, so the count is environment-dependent. The
-        // contract under test is the SINGLE-ATTEMPT part: two consecutive
-        // cache-touching calls must observe the same session set (no
-        // re-import between them) and no error.
-        let svc = SessionService::new();
-        let first = svc.list_sessions().await;
-        let second = svc.list_sessions().await;
-        assert_eq!(first.len(), second.len(), "no re-import between calls");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        corpus_sessions(tmp.path());
+        let connector = FixtureClaudeConnector(tmp.path().to_path_buf());
+        let registry = ConnectorRegistry::with_connectors(vec![Box::new(connector)]);
+        let svc = SessionService::with_registry(registry);
+
+        let ids = |sessions: Vec<Session>| {
+            let mut ids: Vec<_> = sessions
+                .into_iter()
+                .map(|session| session.external_id)
+                .collect();
+            ids.sort();
+            ids
+        };
+        let first_ids = ids(svc.list_sessions().await);
+        assert_eq!(first_ids, ["id0", "id1", "id2"]);
+
+        write_claude_jsonl(
+            tmp.path(),
+            "s3.jsonl",
+            &[
+                claude_user_entry("id3", "/proj", "hello"),
+                claude_assistant_entry("id3", "hi there"),
+            ],
+        );
+        assert_eq!(ids(svc.list_sessions().await), first_ids);
     }
 }

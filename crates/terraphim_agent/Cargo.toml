@@ -62,7 +62,7 @@ log = { workspace = true }
 env_logger = "0.11"
 urlencoding = { version = "2.1", optional = true }
 ahash = "0.8"
-terraphim_update = { path = "../terraphim_update", version = "=3.1.4" }
+terraphim_update = { path = "../terraphim_update", version = "=3.1.5" }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 regex = "1.12"
 glob = "0.3"
@@ -89,8 +89,8 @@ terraphim_settings = { version = "=3.1.2" }
 terraphim_persistence = { version = "=3.1.2" }
 terraphim_agent_evolution = { version = "=3.1.2" }
 terraphim_config = { version = "=3.1.2" }
-terraphim_grep = { path = "../terraphim_grep", version = "=3.1.4", default-features = false }
-terraphim_command_runtime = { path = "../terraphim_command_runtime", version = "=3.1.4" }
+terraphim_grep = { path = "../terraphim_grep", version = "=3.1.5", default-features = false }
+terraphim_command_runtime = { path = "../terraphim_command_runtime", version = "=3.1.5" }
 # fs-traversal: registry terraphim_config 1.20.2 imports parse_markdown_directives_dir, which automata 1.21.1+ gates behind it.
 # Published on crates.io since 3.1.2, so it comes from the registry like every other train crate.
 terraphim_librarian = "=3.1.2"
@@ -103,8 +103,8 @@ terraphim_middleware = { version = "=3.1.2" }
 terraphim_rolegraph = { version = "=3.1.2" }
 # Memory and learnings library extracted from this crate (#571). Sibling
 # workspace crate, so a path dep with the registry version for packaging.
-terraphim_memory = { path = "../terraphim_memory", version = "=3.1.4", default-features = false }
-terraphim_hooks = { path = "../terraphim_hooks", version = "=3.1.4" }
+terraphim_memory = { path = "../terraphim_memory", version = "=3.1.5", default-features = false }
+terraphim_hooks = { path = "../terraphim_hooks", version = "=3.1.5" }
 terraphim_tracker = { version = "=3.1.2" }
 terraphim_orchestrator = { version = "=3.1.2" }
 # Session search (#95): depend on the canonical terraphim-registry release.
@@ -114,11 +114,19 @@ terraphim_orchestrator = { version = "=3.1.2" }
 # published package is the release artifact being validated.
 # Sibling workspace crate: must be a path dep, otherwise the workspace compiles
 # two different terraphim_sessions (the local one and a published copy). Refs #112.
-terraphim_sessions = { path = "../terraphim_sessions", version = "=3.1.4", optional = true, features = ["tsa-full", "aider-connector", "codex-connector", "cursor-connector", "opencode-connector", "minimax-connector", "devin-connector", "grok-connector", "nimbalyst-connector", "kilo-connector", "antigravity-connector", "search-index"] }
+terraphim_sessions = { path = "../terraphim_sessions", version = "=3.1.5", optional = true, features = ["tsa-full", "aider-connector", "codex-connector", "cursor-connector", "opencode-connector", "minimax-connector", "devin-connector", "grok-connector", "nimbalyst-connector", "kilo-connector", "antigravity-connector", "search-index"] }
 
 # Checklist definitions are embedded TOML (src/checklists.rs, data/checklists/*.toml).
 # Already in the workspace dependency tree, so this adds no new compile unit.
 toml = "0.8"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
+
+# Tests make FIFOs by system call, as a minimal guest has no `mkfifo` program. The crate forbids
+# unsafe code and `ci_guards` limits it in tests, so both use a safe wrapper, not `libc::mkfifo`.
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1.1", default-features = false, features = ["fs"] }
 
 [dev-dependencies]
 assert_cmd = "2"

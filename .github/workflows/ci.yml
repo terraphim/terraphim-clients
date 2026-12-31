@@ -23,6 +23,7 @@ env:
 
 jobs:
   reject-fork-pr:
+    timeout-minutes: 60
     # A skipped job is not a failed check, so without this a fork PR would look
     # green while the Rust build below never ran. Fail closed instead.
     name: Reject fork PR (Rust CI needs the tailnet runner)
@@ -40,6 +41,7 @@ jobs:
           exit 1
 
   build:
+    timeout-minutes: 90
     # Never run fork PR code on the persistent self-hosted host.
     if: >-
       github.event_name != 'pull_request' ||
@@ -113,13 +115,17 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo build --workspace
+      # No new sleeps in test code (docs/engineering/synthetic-time-testing.md).
+      - run: bash ./scripts/ci/check-test-sleeps.sh
+      # Skills and instructions may only use 1Password through op inject.
+      - run: bash ./scripts/ci/check-op-policy.sh
       - run: cargo test --workspace --lib --no-fail-fast
       # #459: the server-mode client (the `--server` mode) lives behind the
       # `server` feature; the test build enables it through the `repl-full`
       # dev-dependency, but a plain build does not.
       - run: cargo check -p terraphim_agent --features server --all-targets
       - name: Persist and recover authored memory through the CLI
-        run: cargo test --locked -p terraphim_agent --test memory_capture_cli_tests --test memory_apply_cli_tests --test memory_rubric_cli_tests --test agent_store_contract --test agent_learning_store_contract
+        run: cargo test --locked -p terraphim_agent --test memory_capture_cli_tests --test memory_apply_cli_tests --test memory_rubric_cli_tests --test memory_vs_plain_search_cli --test agent_store_contract --test agent_learning_store_contract
       - name: Verify Git session provenance and TracePress compatibility
         run: |
           cargo test --locked -p terraphim_sessions --test git_export
@@ -132,7 +138,7 @@ jobs:
       # Exercise the released grep command against real files and exported
       # synonym graphs, including Linux-only hostile filesystem names.
       - name: Exercise released grep command contracts
-        run: cargo test --locked -p terraphim_grep --test synonym_retrieval --test answer_request --test path_guard_hostile_tree --test single_file_search
+        run: cargo test --locked -p terraphim_grep --test synonym_retrieval --test answer_request --test path_guard_hostile_tree --test single_file_search --test rule_check
       - name: Verify authored synonyms and role boundaries over real MCP stdio
         run: cargo test --locked -p terraphim_mcp_server --test test_mcp_role_contract --test test_mcp_agent_contract
       # GitHub-side home for the updater integration contracts (managed-mode
@@ -155,6 +161,7 @@ jobs:
         run: rm -rf "$RUNNER_TEMP/cargo-home" "$RUNNER_TEMP/target" "$RUNNER_TEMP/tools"
 
   client-packaging-contracts:
+    timeout-minutes: 60
     name: Client DEB/RPM packaging producer contracts
     runs-on: ubuntu-latest
     steps:

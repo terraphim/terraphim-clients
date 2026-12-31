@@ -57,47 +57,9 @@ fn start_test_server() -> Result<(ServerProcessGuard, u16)> {
     .stderr(std::process::Stdio::piped());
     apply_hermetic_env(&mut cmd)?;
 
-    let mut child = ServerProcessGuard::spawn(&mut cmd)?;
-
-    let client = reqwest::blocking::Client::new();
-    let health_url = format!("http://127.0.0.1:{}/health", port);
-
-    // The server is a full Rust service; on a loaded host (several CI jobs starting
-    // servers at once) it needs seconds, not milliseconds. The old window was 5 retries
-    // starting at 50 ms - about 1.5 s total - which passed on an idle machine and failed
-    // intermittently under concurrency (terraphim-clients#486).
-    let mut retries = 60;
-    let mut backoff = Duration::from_millis(100);
-    while retries > 0 {
-        if let Ok(response) = client
-            .get(&health_url)
-            .timeout(Duration::from_secs(1))
-            .send()
-            && response.status().is_success()
-        {
-            println!("Test server is ready on port {}", port);
-            return Ok((child, port));
-        }
-        if let Ok(Some(status)) = child.try_wait() {
-            let stderr = child
-                .take_stderr()
-                .map(|mut stderr| {
-                    let mut output = String::new();
-                    std::io::Read::read_to_string(&mut stderr, &mut output).ok();
-                    output
-                })
-                .unwrap_or_default();
-            return Err(anyhow::anyhow!(
-                "Server exited during startup with {status}: {stderr}"
-            ));
-        }
-        std::thread::sleep(backoff);
-        // Cap the growth: 60 retries with unbounded doubling would wait for years.
-        backoff = (backoff * 2).min(Duration::from_millis(500));
-        retries -= 1;
-    }
-
-    Err(anyhow::anyhow!("Server failed to start on port {}", port))
+    let server = ServerProcessGuard::spawn_ready(&mut cmd, port, Duration::from_secs(30))?;
+    println!("Test server is ready on port {}", port);
+    Ok((server, port))
 }
 
 /// Find an available port

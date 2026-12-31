@@ -4,6 +4,7 @@ on:
   workflow_dispatch:
 jobs:
   build:
+    timeout-minutes: 60
     # This lane starts freshly built executables beside its local server fixture.
     # The legacy Pop!_OS 20.04 dispatcher offloads to a newer glibc worker;
     # it can compile remotely but cannot run the returned binaries (run 51918).
@@ -95,6 +96,11 @@ jobs:
         # A cold native build exceeded RCH's 300-second default on run 51915.
         env:
           RCH_BUILD_TIMEOUT_SEC: "900"
+      # Tests wait for events or drive a synthetic clock; a new sleep in test code
+      # fails here (docs/engineering/synthetic-time-testing.md). After the build,
+      # so terraphim-grep is run from this checkout without a cold compile.
+      - run: RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER="" bash ./scripts/ci/check-test-sleeps.sh
+      - run: RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER="" bash ./scripts/ci/check-op-policy.sh
       # #113: build terraphim_server from terraphim-ai so the
       # server-binary-dependent integration tests have a real binary.
       # terraphim_server is not a workspace member here -- it lives in
@@ -116,6 +122,14 @@ jobs:
       # requirements (1.20.2) match both 1.20.2 and 1.21.0 in the registry
       # and cargo aborts with "patch resolved to more than one candidate".
       - run: RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER="" bash ./scripts/ci/install-native-cargo-tool.sh --locked --git https://git.terraphim.cloud/terraphim/terraphim-ai --tag v1.21.3 --root /tmp/terraphim_server_install --target-dir "$PWD/target/install" --config 'registries.terraphim.index="sparse+https://git.terraphim.cloud/api/packages/terraphim/cargo/"' --config 'registry.global-credential-providers=["cargo:token"]' --bin terraphim_server terraphim_server
+      # The news librarian tests run the terraphim-grep of this checkout, never one on PATH.
+      - run: RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER="" bash ./scripts/ci/install-native-cargo-tool.sh --locked --debug --force --path crates/terraphim_grep --root /tmp/terraphim_grep_install --target-dir "$PWD/target/install" --bin terraphim-grep
+      # Focused fast attribution for terraphim-grep warm validation: runs before
+      # the full workspace --all-targets step so a grep regression fails early.
+      # The workspace --all-targets step below retains binaries, examples and
+      # benchmark runtime assertions; the local benchmark lane is
+      # `fresh-target cargo test --locked -p terraphim_grep --benches`.
+      - run: RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER="" cargo test --locked -p terraphim_grep --lib --tests --bins --no-fail-fast
       # Refs terraphim/terraphim-agents#91: --all-targets exercises binaries,
       # examples, and the integration suite in tests/*.rs. --lib silently
       # excluded those, hiding the 2026-07-31 family of regressions. This step
@@ -158,7 +172,7 @@ jobs:
       # only strict lane was a focused one (Refs #497, #500, #513).
       - run: |
           test -z "$GITEA_TOKEN" || export CARGO_REGISTRIES_TERRAPHIM_TOKEN="Bearer $GITEA_TOKEN"
-          RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER="" PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH" TERRAPHIM_STRICT_TOOLCHAIN=1 TERRAPHIM_SERVER_BIN=/tmp/terraphim_server_install/bin/terraphim_server cargo test --workspace --all-targets --no-fail-fast
+          RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER="" PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH" TERRAPHIM_STRICT_TOOLCHAIN=1 TERRAPHIM_SERVER_BIN=/tmp/terraphim_server_install/bin/terraphim_server TERRAPHIM_GREP_BIN=/tmp/terraphim_grep_install/bin/terraphim-grep cargo test --workspace --all-targets --no-fail-fast
       # #248: focused strict-manifest/integrity rollback attribution. Python
       # workflow contracts run on GitHub because the native runner command
       # policy allows cargo and repo scripts, not arbitrary Python commands.

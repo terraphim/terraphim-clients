@@ -1,6 +1,6 @@
 [package]
 name = "terraphim_update"
-version = "3.1.4"
+version = "3.1.5"
 edition.workspace = true
 authors = ["Terraphim Contributors"]
 description = "Shared auto-update functionality for Terraphim AI binaries"

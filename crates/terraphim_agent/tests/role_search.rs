@@ -97,3 +97,61 @@ fn alias_search_returns_the_source_before_applying_limit() -> anyhow::Result<()>
     );
     Ok(())
 }
+
+#[test]
+fn librarian_alias_finds_label_and_retains_identifier_and_literal_evidence() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let kg = root.join("concepts");
+    let notes = root.join("notes");
+    fs::create_dir(&kg)?;
+    fs::create_dir(&notes)?;
+    let concept = kg.join("ref_42.md");
+    let source = "# Station concourse\n\nsynonyms:: main hall\ncontext:: travel\nis_a:: place\nusage:: Meet in the station concourse.\nsource:: guide\n";
+    fs::write(&concept, source)?;
+    let label = "Meet in the station concourse.";
+    let identifier = "The catalogue uses ref_42.";
+    let alias = "Walk through the main hall.";
+    fs::write(notes.join("guide.md"), label)?;
+    let cfg = root.join("role.json");
+    fs::write(&cfg, json!({
+        "id":"Embedded", "default_role":"Travel", "selected_role":"Travel",
+        "roles":{"Travel":{
+            "name":"Travel","shortname":"travel","relevance_function":"terraphim-graph","theme":"lumen","terraphim_it":false,
+            "haystacks":[{"location":notes,"read_only":true,"service":"Ripgrep"}],
+            "kg":{"automata_path":null,"knowledge_graph_local":{"input_type":"markdown","path":kg},"public":false,"publish":false}
+        }}
+    }).to_string())?;
+    let search = |query: &str, limit: &str| -> anyhow::Result<Value> {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_terraphim-agent"));
+        cli_test_env::set_hermetic_env_with_role_config(&mut cmd, root, Some(&cfg))?;
+        let output = cmd
+            .current_dir(root)
+            .arg("--config")
+            .arg(&cfg)
+            .args([
+                "--robot", "--format", "json", "search", query, "--role", "Travel", "--limit",
+                limit, "--fields", "full",
+            ])
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        let response: Value = serde_json::from_slice(&output.stdout)?;
+        Ok(response["data"].clone())
+    };
+    for q in ["main hall", "ref_42"] {
+        let data = search(q, "1")?;
+        assert_eq!(data["concepts_matched"], json!(["ref_42"]), "{data}");
+        assert_eq!(data["results"][0]["preview"], label, "{q}: {data}");
+    }
+    fs::write(notes.join("reference.md"), identifier)?;
+    fs::write(notes.join("alias.md"), alias)?;
+    let data = search("MAIN HALL", "10")?;
+    let hits = data["results"].as_array().unwrap();
+    assert_eq!(hits.len(), 3, "{data}");
+    for sentence in [label, identifier, alias] {
+        assert!(hits.iter().any(|hit| hit["preview"] == sentence), "{data}");
+    }
+    assert_eq!(search("unrelated ballast", "1")?["results"], json!([]));
+    assert_eq!(fs::read_to_string(concept)?, source);
+    Ok(())
+}

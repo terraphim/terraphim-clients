@@ -17,6 +17,7 @@ concurrency:
 
 jobs:
   finalize:
+    timeout-minutes: 60
     name: Verify, Apple-sign, archive-sign, and stage
     if: >-
       github.repository == 'terraphim/terraphim-clients' &&
@@ -313,6 +314,7 @@ jobs:
           if-no-files-found: warn
 
   consumer-verify-and-publish:
+    timeout-minutes: 60
     name: Fresh-consumer verify and publish
     needs: finalize
     if: >-

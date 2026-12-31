@@ -17,8 +17,7 @@ mod support;
 use std::io::Read;
 use std::net::TcpListener;
 use std::process::Command;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use support::binary::agent_binary;
@@ -29,15 +28,16 @@ use support::cli_test_env::{create_hermetic_root, set_hermetic_env};
 const UPDATE_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// A loopback server that accepts every connection and never replies.
-/// Returns its base URL and a count of accepted connections.
-fn silent_update_server() -> (String, Arc<AtomicUsize>) {
+/// Returns its base URL and a channel that reports each accepted connection.
+fn silent_update_server() -> (String, mpsc::Receiver<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let url = format!("http://{}", listener.local_addr().expect("local addr"));
-    let accepted = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&accepted);
+    let (accepted, connections) = mpsc::channel();
     std::thread::spawn(move || {
+        // The listener thread owns the sender, so the channel stays connected
+        // and a quiet window reads as a timeout, never a disconnection.
         for stream in listener.incoming().map_while(Result::ok) {
-            counter.fetch_add(1, Ordering::SeqCst);
+            let _ = accepted.send(());
             // Hold the connection open, read and discard, never write.
             std::thread::spawn(move || {
                 let mut stream = stream;
@@ -46,7 +46,7 @@ fn silent_update_server() -> (String, Arc<AtomicUsize>) {
             });
         }
     });
-    (url, accepted)
+    (url, connections)
 }
 
 fn roles_list(update_url: &str, skip_check: bool) -> (std::process::Output, Duration) {
@@ -68,7 +68,7 @@ fn roles_list(update_url: &str, skip_check: bool) -> (std::process::Output, Dura
 
 #[test]
 fn a_command_does_not_wait_on_an_unanswered_update_check() {
-    let (url, _accepted) = silent_update_server();
+    let (url, _connections) = silent_update_server();
     let (output, elapsed) = roles_list(&url, false);
     assert!(
         output.status.success(),
@@ -108,28 +108,27 @@ fn long_lived_agent(update_url: &str, skip_check: bool) -> std::process::Child {
 /// process kept alive at least five times as long contacts it never.
 #[test]
 fn the_off_switch_makes_no_update_request() {
-    let (url, accepted) = silent_update_server();
+    let (url, connections) = silent_update_server();
     let started = Instant::now();
     let mut enabled = long_lived_agent(&url, false);
-    while accepted.load(Ordering::SeqCst) == 0 && started.elapsed() < UPDATE_REQUEST_TIMEOUT {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let first_request = connections.recv_timeout(UPDATE_REQUEST_TIMEOUT);
     let to_first_request = started.elapsed();
     enabled.kill().expect("stop enabled agent");
     enabled.wait().expect("reap enabled agent");
     assert!(
-        accepted.load(Ordering::SeqCst) > 0,
+        first_request.is_ok(),
         "control: with the check enabled, no update request arrived within \
          {UPDATE_REQUEST_TIMEOUT:?}, so this test could not show the switch works"
     );
 
-    let (url, accepted) = silent_update_server();
+    let (url, connections) = silent_update_server();
     let window = (to_first_request * 5).max(Duration::from_secs(1));
     let mut skipped = long_lived_agent(&url, true);
-    let started = Instant::now();
-    while started.elapsed() < window {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    // Watching for an event that must not happen. The agent is another
+    // process and reports no "check skipped" event, and a synthetic clock
+    // cannot reach it, so this needs a real window, scaled from the control.
+    // The wait ends early, and fails, if a connection arrives.
+    let request = connections.recv_timeout(window);
     let still_running = skipped.try_wait().expect("poll agent").is_none();
     skipped.kill().expect("stop agent");
     skipped.wait().expect("reap agent");
@@ -138,8 +137,8 @@ fn the_off_switch_makes_no_update_request() {
         "learn hook exited early; the window proves nothing"
     );
     assert_eq!(
-        accepted.load(Ordering::SeqCst),
-        0,
+        request,
+        Err(mpsc::RecvTimeoutError::Timeout),
         "TERRAPHIM_SKIP_UPDATE_CHECK=1 must not contact the update server \
          (watched for {window:?}; the enabled control's first request came \
          after {to_first_request:?})"

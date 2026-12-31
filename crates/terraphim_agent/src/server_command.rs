@@ -602,6 +602,7 @@ pub(crate) async fn run_server_command(
             std::process::exit(1);
         }
         Command::Guard {
+            skill,
             command,
             json,
             fail_open,
@@ -610,6 +611,9 @@ pub(crate) async fn run_server_command(
             explain,
         } => {
             // Guard works the same in server mode - no server needed for pattern matching
+            if let Some(path) = skill {
+                return crate::guard_patterns::check_skill(&path, json);
+            }
             let input_command = match command {
                 Some(c) => c,
                 None => {
@@ -650,7 +654,8 @@ pub(crate) async fn run_server_command(
                     .map_err(|e| anyhow::anyhow!("{}", e))?
                 }
                 (None, None) => guard_patterns::CommandGuard::new(),
-            };
+            }
+            .with_op_inject_only(guard_patterns::op_inject_only_from_env());
             let result = guard.check(&input_command);
 
             if explain {

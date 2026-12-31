@@ -13,10 +13,11 @@ members = [
     "crates/terraphim_memory",
     "crates/terraphim_tools",
     "crates/terraphim_mcp",
+    "crates/terraphim_clock",
 ]
 
 [workspace.package]
-version = "3.1.4"
+version = "3.1.5"
 edition = "2024"
 authors = ["Terraphim Team <team@terraphim.ai>"]
 documentation = "https://terraphim.ai"

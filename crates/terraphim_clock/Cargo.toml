@@ -1,0 +1,25 @@
+[package]
+name = "terraphim_clock"
+version.workspace = true
+edition.workspace = true
+authors = ["Terraphim Contributors"]
+description = "Injectable clocks: the system clock, and a synthetic clock that can be scaled, paused and advanced like a game clock"
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# Async sleeping on a clock (`AsyncClock`).
+tokio = ["dep:tokio"]
+# Lockstep with `tokio::time::pause`/`advance`. Enable from dev-dependencies
+# only: it turns on tokio's `test-util`.
+tokio-test-util = ["tokio", "tokio/test-util"]
+
+[dependencies]
+tokio = { version = "1", default-features = false, features = ["macros", "sync", "time"], optional = true }
+
+[dev-dependencies]
+# Self dependency so that `cargo test --workspace` also runs the async tests.
+# No `version`, so cargo drops it from a published manifest.
+terraphim_clock = { path = ".", features = ["tokio-test-util"] }
+tokio = { version = "1", default-features = false, features = ["macros", "rt", "sync", "time", "test-util"] }

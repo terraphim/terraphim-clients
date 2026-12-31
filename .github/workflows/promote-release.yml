@@ -35,6 +35,7 @@ permissions:
 
 jobs:
   promote:
+    timeout-minutes: 120
     name: Promote sealed stage to GitHub release and R2
     runs-on: ubuntu-latest
     permissions:

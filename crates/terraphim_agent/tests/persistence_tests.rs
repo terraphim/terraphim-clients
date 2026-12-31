@@ -6,7 +6,6 @@ use serial_test::serial;
 use std::fs;
 use std::path::PathBuf;
 use std::str;
-use std::thread;
 use std::time::Duration;
 use tempfile::TempDir;
 
@@ -238,8 +237,6 @@ async fn test_config_persistence_across_runs() -> Result<()> {
 
     println!("✓ Set selected_role to '{}' in first run", test_role);
 
-    thread::sleep(Duration::from_millis(500));
-
     let (stdout2, stderr2, code2) = run_tui_command(&["config", "show"], Some(test_root))?;
 
     assert_eq!(
@@ -302,9 +299,6 @@ async fn test_role_switching_persistence() -> Result<()> {
             "  ✓ Role '{}' set (immediate persistence not required)",
             role
         );
-
-        // Small delay to ensure persistence writes complete
-        thread::sleep(Duration::from_millis(200));
     }
 
     let (final_stdout, final_stderr, final_code) =

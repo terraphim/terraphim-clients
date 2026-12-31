@@ -31,7 +31,8 @@ mod cli_helpers;
 mod cli_schema;
 mod decisions;
 mod learn_command;
-mod librarian;
+#[path = "librarian/host_cli.rs"]
+mod librarian_cli;
 mod linked_task;
 mod listener;
 mod memory_command;
@@ -550,7 +551,7 @@ fn main() -> Result<()> {
         return linked_task::run(command, format.is_machine_readable());
     }
     if let Some(Command::Librarian(command)) = &cli.command {
-        return librarian::run(command, cli.server, cli.robot, &cli.format);
+        return librarian_cli::run(command, cli.server, cli.robot, &cli.format);
     }
 
     let output = resolve_output_config(cli.robot, cli.format.clone());
@@ -939,7 +940,8 @@ async fn handle_guard_command(args: &GuardArgs<'_>) -> Result<()> {
             .map_err(|e| anyhow::anyhow!("Failed to load custom guard allowlist: {}", e))?
         }
         (None, None) => guard_patterns::CommandGuard::new(),
-    };
+    }
+    .with_op_inject_only(guard_patterns::op_inject_only_from_env());
     let result = guard.check(&input_command);
 
     if args.explain {
@@ -1581,9 +1583,17 @@ async fn handle_search_command(
                 search_query.search_term = original.clone();
                 docs.extend(service.search_with_query(&search_query).await?);
             }
+            let label = role_search::additional_label(term);
+            if let Some(phrase) = &label
+                && phrase != &original
+            {
+                search_query.search_term = phrase.clone();
+                docs.extend(service.search_with_query(&search_query).await?);
+            }
             role_search::rank(
                 docs,
                 term.value.as_str(),
+                label.as_ref(),
                 original.as_str(),
                 *include_pinned,
                 *limit,
@@ -1745,6 +1755,7 @@ async fn run_offline_command(
 ) -> Result<()> {
     // Handle stateless commands that don't need TuiService first
     if let Command::Guard {
+        skill,
         command: guard_command,
         json,
         fail_open,
@@ -1753,6 +1764,9 @@ async fn run_offline_command(
         explain,
     } = &command
     {
+        if let Some(path) = skill {
+            return guard_patterns::check_skill(path, *json);
+        }
         return handle_guard_command(&GuardArgs {
             command: guard_command,
             json: *json,
@@ -1922,6 +1936,7 @@ async fn run_offline_command(
             text,
             role,
             connectivity,
+            domain_model,
             checklist,
             json,
         } => {
@@ -1930,6 +1945,7 @@ async fn run_offline_command(
                     text,
                     role,
                     connectivity,
+                    domain_model,
                     checklist,
                     json,
                 },
@@ -2476,6 +2492,7 @@ struct ValidateArgs {
     text: Option<String>,
     role: Option<String>,
     connectivity: bool,
+    domain_model: Option<std::path::PathBuf>,
     checklist: Option<String>,
     json: bool,
 }
@@ -2493,6 +2510,25 @@ async fn handle_validate_command(args: ValidateArgs, service: &TuiService) -> Re
             buffer.trim().to_string()
         }
     };
+
+    if let Some(path) = args.domain_model {
+        let outcome = async {
+            let role = service.resolve_role(args.role.as_deref()).await?;
+            service.domain_connectivity(&role, &path, &input_text).await
+        }
+        .await;
+        let result = outcome.unwrap_or_else(|error| {
+            eprintln!("Domain validation failed: {error:#}");
+            std::process::exit(2);
+        });
+        if args.json {
+            println!("{}", serde_json::to_string(&result)?);
+        } else {
+            println!("{}", result.message);
+            println!("Matched terms: {:?}", result.matched_terms);
+        }
+        return Ok(());
+    }
 
     let role_name = service.resolve_role(args.role.as_deref()).await?;
 

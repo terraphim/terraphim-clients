@@ -173,7 +173,7 @@ pub(crate) enum Command {
     /// Capture and reopen Markdown tasks with conversation or page links
     LinkedTask(crate::linked_task::Args),
     /// Change a layer through proposals, a gate and human decisions
-    Librarian(crate::librarian::Args),
+    Librarian(crate::librarian_cli::Args),
     /// Manage configuration (show, set, validate, reload)
     Config {
         #[command(subcommand)]
@@ -240,6 +240,9 @@ pub(crate) enum Command {
         /// Check if all matched terms are connected by a single path
         #[arg(long, default_value_t = false)]
         connectivity: bool,
+        /// Test a shared component of the supplied JSON model instead of a single trail.
+        #[arg(long, requires = "connectivity", conflicts_with = "checklist")]
+        domain_model: Option<PathBuf>,
         /// Validate against a named checklist (e.g., "code_review", "security")
         #[arg(long)]
         checklist: Option<String>,
@@ -313,6 +316,10 @@ pub(crate) enum Command {
     },
     /// Check command against safety guard patterns (blocks destructive git/fs commands)
     Guard {
+        /// Check a skill file (Markdown or `.sh`) or directory for forbidden
+        /// 1Password commands. Report line numbers only.
+        #[arg(long, conflicts_with = "command")]
+        skill: Option<std::path::PathBuf>,
         /// Command to check (reads from stdin if not provided)
         command: Option<String>,
         /// Output as JSON

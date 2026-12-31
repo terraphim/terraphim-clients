@@ -35,6 +35,7 @@ env:
 
 jobs:
   discover:
+    timeout-minutes: 60
     name: Discover admitted releases
     runs-on: ubuntu-latest
     steps:
@@ -64,6 +65,7 @@ jobs:
           retention-days: 30
 
   propose:
+    timeout-minutes: 60
     name: Propose update PR
     needs: discover
     runs-on: ubuntu-latest

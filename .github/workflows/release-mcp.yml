@@ -44,6 +44,7 @@ concurrency:
 
 jobs:
   preflight:
+    timeout-minutes: 60
     name: Validate tag and crate version
     runs-on: ubuntu-latest
     outputs:
@@ -122,6 +123,7 @@ jobs:
           fi
 
   build:
+    timeout-minutes: 60
     name: Build ${{ matrix.target }}
     needs: preflight
     permissions:
@@ -252,6 +254,7 @@ jobs:
           overwrite: false
 
   universal-macos:
+    timeout-minutes: 60
     name: Create universal macOS binary
     needs: [preflight, build]
     runs-on: [self-hosted, macOS, ARM64, release-macos]
@@ -308,6 +311,7 @@ jobs:
           overwrite: false
 
   assemble:
+    timeout-minutes: 60
     name: Assemble assets and checksums
     needs: [preflight, build, universal-macos]
     # Needs no registry: stays on a GitHub-hosted runner. Read-only, no
@@ -337,6 +341,7 @@ jobs:
         run: echo 'Dry run, assets assembled and uploaded as a workflow artefact, no release created.'
 
   publish:
+    timeout-minutes: 60
     name: Publish the pre-release
     needs: [preflight, assemble]
     if: needs.preflight.outputs.dry_run != 'true'

@@ -1,0 +1,19 @@
+# Sleeps in test code that predate the events-first rule
+# (docs/engineering/synthetic-time-testing.md). This list only shrinks: replace
+# the wait with an event or a synthetic clock, then delete its entry. A new
+# entry needs a comment above it saying why neither is possible.
+# Format: count<TAB>path<TAB>source line
+1	crates/terraphim_agent/src/shared_learning/wiki_sync.rs	write_executable_script(&script, "#!/bin/sh\nsleep 5\n");
+# Not backlog: tokio time is paused in that test, so this timer is virtual and
+# is the thing being checked for lockstep with the synthetic clock.
+1	crates/terraphim_clock/src/synthetic/tests.rs	let timer = tokio::spawn(tokio::time::sleep(5 * SEC));
+1	crates/terraphim_mcp/tests/extension_points.rs	std::thread::sleep(Duration::from_millis(20));
+1	crates/terraphim_mcp_server/tests/streamable_http.rs	tokio::time::sleep(Duration::from_millis(100)).await;
+1	crates/terraphim_mcp_server/tests/test_tools_list.rs	thread::sleep(std::time::Duration::from_millis(100));
+1	crates/terraphim_mcp_server/tests/test_tools_list.rs	thread::sleep(std::time::Duration::from_secs(3));
+1	crates/terraphim_sessions/src/connector/native.rs	let deadline = tokio::time::sleep(Duration::from_millis(collect_ms));
+2	crates/terraphim_sessions/src/connector/native.rs	tokio::time::sleep(Duration::from_millis(10)).await;
+1	crates/terraphim_sessions/src/connector/native.rs	tokio::time::sleep(Duration::from_millis(100)).await;
+2	crates/terraphim_update/src/scheduler.rs	tokio::time::sleep(Duration::from_millis(100)).await;
+1	crates/terraphim_update/src/scheduler.rs	tokio::time::sleep(Duration::from_millis(150)).await;
+1	crates/terraphim_update/src/scheduler.rs	tokio::time::sleep(Duration::from_millis(200)).await;

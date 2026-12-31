@@ -1,4 +1,6 @@
 use anyhow::Result;
+mod domain;
+pub use domain::DomainConnectivity;
 mod project_selection;
 mod shared_selection;
 use project_selection::RoleProject;

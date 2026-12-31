@@ -2,6 +2,18 @@
 
 All notable changes to terraphim_grep are documented here.
 
+## [3.1.5] - 2026-12-31
+
+### Added
+- `--rule FILE` checks a rule over a folder and fails when something breaks it
+  (#718).
+
+### Fixed
+- Updates on Linux keep a program that starts (#717). The GNU build runs on
+  systems with glibc 2.28 or later. A static MUSL program updates to the MUSL
+  build. The new program must start before it replaces the old one. If it does
+  not start, the installed program stays.
+
 ## [3.1.3] - 2026-12-27
 
 ### Fixed

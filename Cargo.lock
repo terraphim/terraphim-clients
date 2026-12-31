@@ -5977,7 +5977,7 @@ dependencies = [
 
 [[package]]
 name = "terraphim-cli"
-version = "3.1.4"
+version = "3.1.5"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -6053,7 +6053,7 @@ dependencies = [
 
 [[package]]
 name = "terraphim_agent"
-version = "3.1.4"
+version = "3.1.5"
 dependencies = [
  "ahash",
  "anyhow",
@@ -6085,6 +6085,7 @@ dependencies = [
  "reqwest",
  "rusqlite",
  "rustc_version",
+ "rustix 1.1.4",
  "rustls",
  "rustyline",
  "semver",
@@ -6203,8 +6204,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "terraphim_clock"
+version = "3.1.5"
+dependencies = [
+ "terraphim_clock",
+ "tokio",
+]
+
+[[package]]
 name = "terraphim_command_runtime"
-version = "3.1.4"
+version = "3.1.5"
 dependencies = [
  "anyhow",
  "terraphim_automata",
@@ -6262,7 +6271,7 @@ dependencies = [
 
 [[package]]
 name = "terraphim_grep"
-version = "3.1.4"
+version = "3.1.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6274,6 +6283,7 @@ dependencies = [
  "ignore",
  "libc",
  "log",
+ "proc-macro2",
  "reqwest",
  "rustls",
  "serde",
@@ -6295,7 +6305,7 @@ dependencies = [
 
 [[package]]
 name = "terraphim_hooks"
-version = "3.1.4"
+version = "3.1.5"
 dependencies = [
  "dirs 5.0.1",
  "serde",
@@ -6368,7 +6378,7 @@ dependencies = [
 
 [[package]]
 name = "terraphim_mcp"
-version = "3.1.4"
+version = "3.1.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6409,7 +6419,7 @@ dependencies = [
 
 [[package]]
 name = "terraphim_mcp_server"
-version = "3.1.4"
+version = "3.1.5"
 dependencies = [
  "ahash",
  "anyhow",
@@ -6446,7 +6456,7 @@ dependencies = [
 
 [[package]]
 name = "terraphim_memory"
-version = "3.1.4"
+version = "3.1.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6504,7 +6514,7 @@ dependencies = [
 
 [[package]]
 name = "terraphim_negative_contribution"
-version = "3.1.4"
+version = "3.1.5"
 dependencies = [
  "log",
  "terraphim_automata",
@@ -6668,7 +6678,7 @@ dependencies = [
 
 [[package]]
 name = "terraphim_sessions"
-version = "3.1.4"
+version = "3.1.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6747,7 +6757,7 @@ checksum = "ec45c97acff0d1d4fef2a98a5441372e70338c36f7007cf5790d36387e03db30"
 
 [[package]]
 name = "terraphim_tools"
-version = "3.1.4"
+version = "3.1.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6817,7 +6827,7 @@ dependencies = [
 
 [[package]]
 name = "terraphim_update"
-version = "3.1.4"
+version = "3.1.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

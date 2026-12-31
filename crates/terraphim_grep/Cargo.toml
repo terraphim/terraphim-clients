@@ -25,7 +25,7 @@ cap-std = "4.0.3"
 log.workspace = true
 # Shared self-update backend (R2 manifest + GitHub fallback). Same crate the
 # agent uses; provides `terraphim-grep check-update` / `terraphim-grep update`.
-terraphim_update = { path = "../terraphim_update", version = "=3.1.4" }
+terraphim_update = { path = "../terraphim_update", version = "=3.1.5" }
 
 # Path deps include `version` so `cargo publish` accepts the manifest. The script
 # `scripts/publish-crates.sh` rewrites these versions at publish time to align with
@@ -59,6 +59,8 @@ rustls = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 clap = { version = "4", features = ["derive"] }
+# Tokens with line numbers, for `--rule` (src/rule_check.rs).
+proc-macro2 = { version = "1", features = ["span-locations"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -1,0 +1,46 @@
+{
+ "recorded": "2026-12-27",
+ "origin": "Built-in example roles; automation/news-librarian/roles.json in the repository replaces them",
+ "roles": [
+  {
+   "shortname": "ai-engineer",
+   "name": "AI Engineer",
+   "weight": 1.5,
+   "source_sha256_12": "63c2382857c7",
+   "concepts": 12,
+   "terms": 50
+  },
+  {
+   "shortname": "fpf-researcher",
+   "name": "FPF Researcher",
+   "weight": 2.0,
+   "source_sha256_12": "472797f3383e",
+   "concepts": 591,
+   "terms": 3130
+  },
+  {
+   "shortname": "rust-engineer",
+   "name": "Rust Engineer",
+   "weight": 2.0,
+   "source_sha256_12": "40ce4599448f",
+   "concepts": 10,
+   "terms": 123
+  },
+  {
+   "shortname": "terraphim-architect",
+   "name": "Terraphim AI Architect",
+   "weight": 3.0,
+   "source_sha256_12": "6bc5cc80a9ad",
+   "concepts": 5,
+   "terms": 25
+  },
+  {
+   "shortname": "terraphim-developer",
+   "name": "Terraphim AI Developer",
+   "weight": 2.5,
+   "source_sha256_12": "dbc9bf930ff6",
+   "concepts": 9,
+   "terms": 51
+  }
+ ]
+}

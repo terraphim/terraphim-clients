@@ -1,0 +1,3 @@
+{
+ "vocabulary_dirs": [".terraphim/kg", "kg/concepts", "knowledge-garden/news-librarian/kg"]
+}

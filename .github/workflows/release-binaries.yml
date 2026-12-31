@@ -43,6 +43,7 @@ env:
 
 jobs:
   preflight:
+    timeout-minutes: 60
     name: Validate immutable source contract
     runs-on: ubuntu-latest
     permissions:
@@ -173,6 +174,7 @@ jobs:
           echo "source_date_epoch=$(git show -s --format=%ct HEAD)" >> "$GITHUB_OUTPUT"
 
   build-binaries:
+    timeout-minutes: 60
     name: Build immutable binaries for ${{ matrix.target }}
     needs: preflight
     permissions:
@@ -369,6 +371,7 @@ jobs:
           overwrite: false
 
   stage-canonical-linux:
+    timeout-minutes: 60
     name: Stage and hash canonical Linux binaries
     needs: [preflight, build-binaries]
     if: >-
@@ -415,6 +418,7 @@ jobs:
           overwrite: false
 
   build-client-packages:
+    timeout-minutes: 60
     name: Build client managed packages for ${{ matrix.target }}
     needs: [preflight, stage-canonical-linux]
     permissions:
@@ -547,6 +551,7 @@ jobs:
   # The package job downloads external tools, so it must not see a secret.
   # This job gets its finished packages, builds nothing, and signs the RPMs.
   sign-client-rpms:
+    timeout-minutes: 60
     name: Sign client RPMs
     needs: [preflight, build-client-packages]
     if: >-
@@ -596,6 +601,7 @@ jobs:
           overwrite: false
 
   create-universal-macos:
+    timeout-minutes: 60
     name: Create universal macOS agent and grep
     needs: [preflight, build-binaries]
     if: >-
@@ -645,6 +651,7 @@ jobs:
           overwrite: false
 
   sign-and-notarize-macos:
+    timeout-minutes: 60
     name: Finalize all macOS bytes
     needs: [preflight, build-binaries, create-universal-macos]
     if: >-
@@ -760,6 +767,7 @@ jobs:
           overwrite: false
 
   seal-release-stage:
+    timeout-minutes: 60
     name: Validate and seal immutable release stage
     needs: [preflight, build-binaries, stage-canonical-linux, build-client-packages, sign-client-rpms, sign-and-notarize-macos]
     # Managed packages may be skipped only when their stable-version gate is

@@ -19,17 +19,28 @@ pub(super) fn lookup<'a>(dictionary: &'a Thesaurus, query: &str) -> Option<&'a N
         .filter(|t| !t.value.as_str().is_empty())
 }
 
-fn literal(term: &str) -> Result<Regex, regex::Error> {
+/// A librarian file is named for its stable key. Its heading supplies the
+/// phrase used in source documents, which need not resemble the key.
+pub(super) fn additional_label(term: &NormalizedTerm) -> Option<NormalizedTermValue> {
+    let label = NormalizedTermValue::from(term.display());
+    (!label.as_str().is_empty() && label != term.value).then_some(label)
+}
+
+fn literal_pattern(term: &str) -> String {
     let edge = |c: Option<char>| match c {
         Some(ch) if ch.is_alphanumeric() || ch == '_' => r"\b",
         _ => "",
     };
-    Regex::new(&format!(
+    format!(
         "(?i){}{}{}",
         edge(term.chars().next()),
         regex::escape(term),
         edge(term.chars().next_back())
-    ))
+    )
+}
+
+fn literal(term: &str) -> Result<Regex, regex::Error> {
+    Regex::new(&literal_pattern(term))
 }
 
 fn passage<'d>(doc: &'d Document, pattern: &Regex) -> Option<&'d str> {
@@ -141,12 +152,22 @@ pub(super) fn focus_literal(docs: &mut [Document], query: &str, budget: usize) {
 pub(super) fn rank(
     documents: Vec<Document>,
     canonical: &str,
+    label: Option<&NormalizedTermValue>,
     original: &str,
     include_pinned: bool,
     limit: usize,
     budget: usize,
 ) -> Result<Vec<Document>, regex::Error> {
-    let concept = literal(canonical)?;
+    // Both spellings are direct evidence. Compare their original graph
+    // scores in the same tier before considering alias-only passages.
+    let concept = match label {
+        Some(label) => Regex::new(&format!(
+            "{}|{}",
+            literal_pattern(canonical),
+            literal_pattern(label.as_str())
+        ))?,
+        None => literal(canonical)?,
+    };
     let alias = literal(original)?;
     let mut hits = Vec::new();
     for mut doc in documents {
@@ -185,6 +206,43 @@ pub(super) fn rank(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_heading_must_supply_a_distinct_nonempty_phrase() {
+        let term = NormalizedTerm::new(42, "станция".into());
+        assert!(additional_label(&term).is_none());
+        for heading in ["", "   ", " СТАНЦИЯ "] {
+            assert!(additional_label(&term.clone().with_display_value(heading.into())).is_none());
+        }
+        let label = additional_label(&term.with_display_value("  C++ (Rail)  ".into())).unwrap();
+        assert_eq!(label.as_str(), "c++ (rail)");
+        let docs = [
+            ("alias", "access", 100),
+            ("id", "станция", 10),
+            ("label", "C++ (Rail)", 50),
+            ("partial", "CCC Rail", 0),
+        ]
+        .map(|(id, body, score)| Document {
+            id: id.into(),
+            body: body.into(),
+            rank: Some(score),
+            ..Default::default()
+        });
+        let hits = rank(
+            docs.to_vec(),
+            "станция",
+            Some(&label),
+            "access",
+            false,
+            4,
+            120,
+        )
+        .unwrap();
+        assert_eq!(
+            hits.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            ["label", "id", "alias"]
+        );
+    }
 
     #[test]
     fn highest_attached_revision_beats_mentions_but_never_a_stronger_score() {
@@ -319,7 +377,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let hits = rank(docs, "alternative", "ПЛАН Б", false, 2, 120).unwrap();
+        let hits = rank(docs, "alternative", None, "ПЛАН Б", false, 2, 120).unwrap();
         assert_eq!(hits.len(), 2);
         assert_eq!(
             hits[0].description.as_deref(),
@@ -335,7 +393,7 @@ mod tests {
             body: "C++".into(),
             ..Default::default()
         });
-        let hits = rank(docs.to_vec(), "C++", "C++", false, 3, 120).unwrap();
+        let hits = rank(docs.to_vec(), "C++", None, "C++", false, 3, 120).unwrap();
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].id, "a");
         assert!(!literal("C++").unwrap().is_match("CCC"));

@@ -696,6 +696,7 @@ pub(crate) fn no_mmap_budget() -> fff_search::ContentCacheBudget {
 /// Extensions that belong to the `code` haystack. Deliberately an allowlist:
 /// `--haystack code` must not degrade into "every file fff-search indexed",
 /// which is what returned `Cargo.lock` and Markdown above Rust source (#404).
+#[cfg(feature = "code-search")]
 const CODE_EXTENSIONS: &[&str] = &[
     "rs", "py", "pyi", "js", "jsx", "mjs", "cjs", "ts", "tsx", "go", "java", "kt", "kts", "c", "h",
     "cc", "cpp", "cxx", "hpp", "hh", "cs", "rb", "php", "swift", "m", "mm", "scala", "sh", "bash",
@@ -710,6 +711,7 @@ const DOC_EXTENSIONS: &[&str] = &[
 
 /// Dependency lockfiles are never evidence: exclude them from every haystack
 /// unless a future flag asks for them explicitly (#404).
+#[cfg(feature = "code-search")]
 const LOCKFILE_GLOBS: &[&str] = &[
     "**/Cargo.lock",
     "**/package-lock.json",
@@ -740,6 +742,7 @@ fn is_doc_path(path: &str) -> bool {
     extension_lowercase(path).is_some_and(|ext| DOC_EXTENSIONS.contains(&ext.as_str()))
 }
 
+#[cfg(feature = "code-search")]
 pub(crate) fn is_lockfile_path(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     if name.to_ascii_lowercase().ends_with(".lock") {
@@ -778,6 +781,7 @@ pub(crate) fn haystack_constraints(haystack: Haystack) -> Vec<fff_search::Constr
     constraints
 }
 
+#[cfg(feature = "code-search")]
 fn path_matches_haystack(haystack: Haystack, path: &str) -> bool {
     if is_lockfile_path(path) {
         return false;
@@ -793,6 +797,7 @@ fn path_matches_haystack(haystack: Haystack, path: &str) -> bool {
 
 /// The `haystack` label a result carries in JSON output and in the sufficiency
 /// judge's diversity count.
+#[cfg(feature = "code-search")]
 pub(crate) fn chunk_haystack(haystack: Haystack, path: &str) -> &'static str {
     match haystack {
         Haystack::Code => "code",
