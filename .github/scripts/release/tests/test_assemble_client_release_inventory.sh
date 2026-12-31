@@ -83,7 +83,7 @@ test_complete_managed_matrix_is_merged() {
         "terraphim-grep-1.0.0-1.aarch64.rpm" \
         "terraphim-clients-1.0.0-x86_64-unknown-linux-musl.package-sha256sums.txt" \
         "terraphim-clients-1.0.0-aarch64-unknown-linux-musl.package-sha256sums.txt" \
-        "DEB-RPM-PACKAGES-UNSIGNED-STAGE-ONLY.txt"; do
+        "DEB-RPM-PACKAGES-STAGE-ONLY.txt"; do
         [[ -f "$out/$merged" ]] || fail "expected merged asset $out/$merged"
     done
     [[ "$(find "$out" -maxdepth 1 -type f | wc -l)" -eq 12 ]] ||
@@ -405,11 +405,11 @@ test_manifest_with_wrong_hash_fails_checksum_verification() {
         fail "manifest-tampered managed matrix was partially merged"
 }
 
-# The managed DEB/RPM matrix ships no package-manager signature and no
-# centralized provenance attestation; the assembler must machine-encode that
-# boundary alongside the packages so no downstream consumer mistakes them
-# for a signed, centrally-attested release channel (#3336).
-test_managed_matrix_ships_unsigned_stage_only_marker() {
+# The managed DEB/RPM matrix ships no centralized provenance attestation, and
+# only the RPMs are signed. The assembler must machine-encode that boundary
+# alongside the packages so no downstream consumer mistakes them for a
+# centrally-attested release channel (#3336).
+test_managed_matrix_ships_stage_only_marker() {
     local out="$TMP/out22" staging="$TMP/staging22" marker
     mkdir -p "$out"
     make_complete_target "$staging" x86_64-unknown-linux-musl 2.3.4 amd64 x86_64
@@ -419,10 +419,10 @@ test_managed_matrix_ships_unsigned_stage_only_marker() {
         --managed-target x86_64-unknown-linux-musl \
         --managed-target aarch64-unknown-linux-musl
 
-    marker="$out/DEB-RPM-PACKAGES-UNSIGNED-STAGE-ONLY.txt"
-    [[ -f "$marker" ]] || fail "expected unsigned-stage-only marker: $marker"
+    marker="$out/DEB-RPM-PACKAGES-STAGE-ONLY.txt"
+    [[ -f "$marker" ]] || fail "expected stage-only marker: $marker"
     grep -Fq "version: 2.3.4" "$marker" || fail "marker missing resolved managed version"
-    grep -Fq "status: unsigned" "$marker" || fail "marker missing machine-readable unsigned status"
+    grep -Fq "status: rpm-signed deb-unsigned" "$marker" || fail "marker missing machine-readable signing status"
     grep -Fq "promotion: blocked" "$marker" || fail "marker missing machine-readable promotion-blocked status"
     grep -Fq "https://github.com/terraphim/terraphim-ai/issues/3336" "$marker" ||
         fail "marker missing #3336 tracking issue reference"
@@ -430,15 +430,15 @@ test_managed_matrix_ships_unsigned_stage_only_marker() {
 
 # No managed DEB/RPM matrix, nothing to warn about: the marker must not be
 # fabricated onto a binary-only (tar.gz) release inventory.
-test_no_unsigned_marker_without_managed_staging() {
+test_no_marker_without_managed_staging() {
     local out="$TMP/out23"
     mkdir -p "$out"
     : > "$out/terraphim-agent-x86_64-apple-darwin.tar.gz"
     expect_ok --output "$out" --expected-version 1.0.0 --managed-staging "$TMP/staging23-absent" \
         --managed-target x86_64-unknown-linux-musl \
         --managed-target aarch64-unknown-linux-musl
-    [[ ! -e "$out/DEB-RPM-PACKAGES-UNSIGNED-STAGE-ONLY.txt" ]] ||
-        fail "unsigned-stage-only marker must not appear without a managed package matrix"
+    [[ ! -e "$out/DEB-RPM-PACKAGES-STAGE-ONLY.txt" ]] ||
+        fail "stage-only marker must not appear without a managed package matrix"
 }
 
 # #326 P2-4: --expected-version is required.
@@ -520,8 +520,8 @@ test_managed_target_without_staging_rejected
 test_missing_output_dir_rejected
 test_tampered_managed_package_fails_checksum_verification
 test_manifest_with_wrong_hash_fails_checksum_verification
-test_managed_matrix_ships_unsigned_stage_only_marker
-test_no_unsigned_marker_without_managed_staging
+test_managed_matrix_ships_stage_only_marker
+test_no_marker_without_managed_staging
 test_missing_expected_version_rejected
 test_malicious_expected_version_rejected
 test_self_consistent_stale_version_rejected_against_expected_version

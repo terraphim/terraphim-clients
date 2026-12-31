@@ -236,6 +236,7 @@ jobs:
             .github/scripts/nfpm/tests/test_client_nfpm_policy.sh \
             .github/scripts/nfpm/tests/test_client_nfpm_static_lint.sh \
             .github/scripts/nfpm/tests/test_client_nfpm_strip.sh \
+            .github/scripts/nfpm/tests/test_sign_client_rpms.sh \
             .github/scripts/nfpm/tests/test_verify_nfpm.sh \
             .github/scripts/release/tests/test_assemble_client_release_inventory.sh \
           ; do

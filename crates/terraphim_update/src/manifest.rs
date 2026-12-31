@@ -449,12 +449,12 @@ fn expected_targets_for_bin(bin_name: &str) -> Option<BTreeSet<&'static str>> {
 
 /// Ordered list of target triples to try for the current platform.
 ///
-/// Mirrors the GNU→MUSL and native→universal fallback logic used elsewhere in
-/// the updater, kept here as a standalone pub fn so the manifest module is
-/// self-contained.
+/// Both update paths, the R2 manifest and the GitHub release, use this list.
+/// A static MUSL program stays on MUSL builds: its host may have a glibc that
+/// is too old for the GNU build, or no glibc at all.
 pub fn current_target_triples() -> Vec<String> {
     let cur = format!("{}-{}", ARCH, OS);
-    target_triples_for_host(&cur)
+    target_triples_for_host(&cur, cfg!(target_env = "musl"))
         .into_iter()
         .map(String::from)
         .collect()
@@ -491,8 +491,10 @@ pub fn all_target_triples() -> Vec<String> {
 /// manifest module's `resolve_asset_url`) treat an empty result as
 /// "no asset for this target", which is the correct behaviour for an
 /// unsupported platform.
-fn target_triples_for_host(host: &str) -> Vec<&'static str> {
+fn target_triples_for_host(host: &str, musl_program: bool) -> Vec<&'static str> {
     match host {
+        "x86_64-linux" if musl_program => vec!["x86_64-unknown-linux-musl"],
+        "aarch64-linux" if musl_program => vec!["aarch64-unknown-linux-musl"],
         "x86_64-linux" => vec!["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl"],
         "aarch64-linux" => vec!["aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl"],
         "x86_64-windows" => vec!["x86_64-pc-windows-msvc"],
@@ -667,6 +669,32 @@ mod tests {
     #[test]
     fn test_backend_default_is_r2() {
         assert_eq!(UpdateBackend::default(), UpdateBackend::R2);
+    }
+
+    #[test]
+    fn test_musl_program_never_takes_a_gnu_build() {
+        for host in ["x86_64-linux", "aarch64-linux"] {
+            let musl = target_triples_for_host(host, true);
+            assert_eq!(musl.len(), 1, "{host}: {musl:?}");
+            assert!(musl[0].ends_with("-linux-musl"), "{host}: {musl:?}");
+
+            let gnu = target_triples_for_host(host, false);
+            assert!(gnu[0].ends_with("-linux-gnu"), "{host}: {gnu:?}");
+            assert_eq!(gnu[1..], musl[..], "{host}");
+        }
+    }
+
+    #[test]
+    fn test_macos_falls_back_to_the_universal_build() {
+        for (host, native) in [
+            ("x86_64-macos", "x86_64-apple-darwin"),
+            ("aarch64-macos", "aarch64-apple-darwin"),
+        ] {
+            assert_eq!(
+                target_triples_for_host(host, false),
+                [native, "universal-apple-darwin"]
+            );
+        }
     }
 
     #[test]
