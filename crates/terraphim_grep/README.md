@@ -6,6 +6,8 @@ Intelligent hybrid grep with RLM (Retrieval-Language Model) fallback and knowled
 
 `terraphim_grep` is a search crate that combines local code search, knowledge-graph (KG) concept boosting, and optional LLM synthesis into a single pipeline. It retrieves local evidence using the configured thesaurus, applies KG-aware boosting, and optionally synthesizes an answer when explicitly requested and enough evidence is available.
 
+The normative behaviour for version 3.1.3 is in [docs/specs/terraphim-grep-3.1.3.md](../../docs/specs/terraphim-grep-3.1.3.md), with the traceability checker and real-binary probes under `scripts/`. The [search-stack specifications index](../../docs/specs/README.md) also covers fff-search 0.11.0, ripgrep 16.0.0 and the current-main `--rule` supplement.
+
 ## Features
 
 - **Hybrid Search**: Local code search combined with KG concept lookup
@@ -378,3 +380,10 @@ cargo bench -p terraphim_grep --features code-search
 ## License
 
 MIT
+
+## Rules
+
+`terraphim-grep --rule <FILE> [--paths <ROOT>]` checks a tree for calls that
+test code must not make, and exits non-zero on any finding. See
+`.terraphim/rules/no-test-sleeps.json` in the repository, and
+`docs/engineering/synthetic-time-testing.md` for what it covers.

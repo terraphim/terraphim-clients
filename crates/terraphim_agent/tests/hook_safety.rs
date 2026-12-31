@@ -183,6 +183,19 @@ fn rm_rf_tmp_foo_passes_through_with_warning() {
 }
 
 #[test]
+fn op_read_denied_by_default_guard() {
+    let (code, stdout, _) = run_hook(
+        &[],
+        &make_payload("git status && op --account demo read ref"),
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        parse(&stdout)["hookSpecificOutput"]["permissionDecision"],
+        "deny"
+    );
+}
+
+#[test]
 fn rm_rf_root_denied_by_default_guard() {
     // `rm -rf /` is not in the allowlist (`/tmp/`, `/var/folders/`, etc.) so the
     // destructive-pattern guard must deny it. The output uses Claude Code's

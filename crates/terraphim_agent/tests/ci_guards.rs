@@ -13,14 +13,18 @@
 //! inside it is fine -- `packaged_install_graph_regression` already runs
 //! `cargo package` this way. Refs #118.
 
+#[cfg(target_os = "linux")]
+#[path = "support/server_process.rs"]
+mod server_process;
+#[cfg(target_os = "linux")]
+use server_process::ExitWatch;
+
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::process::Child;
 use std::process::Command;
 #[cfg(target_os = "linux")]
-use std::thread;
-#[cfg(target_os = "linux")]
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn workspace_root() -> PathBuf {
     // CARGO_MANIFEST_DIR is crates/terraphim_agent
@@ -1040,6 +1044,8 @@ impl TestProcess {
             Command::new(binary)
                 .args(["-c", script])
                 .current_dir(cwd)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
                 .spawn()
                 .expect("spawn controlled cleanup process"),
         )
@@ -1057,18 +1063,18 @@ impl TestProcess {
     }
 
     fn wait_for_exit(&mut self, context: &str) -> std::process::ExitStatus {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Some(status) = self.0.try_wait().expect("inspect controlled process") {
-                return status;
-            }
-            assert!(
-                Instant::now() < deadline,
+        let mut exit = ExitWatch::new(self.id());
+        if exit.wait(Duration::from_secs(5)).is_none() {
+            // Kill first, so that the watcher can finish.
+            let _ = self.0.kill();
+            exit.join();
+            panic!(
                 "{context} process {} did not exit within 5 seconds",
                 self.id()
             );
-            thread::sleep(Duration::from_millis(10));
         }
+        exit.join();
+        self.0.wait().expect("reap controlled process")
     }
 }
 
@@ -1080,6 +1086,32 @@ impl Drop for TestProcess {
         }
         let _ = self.0.wait();
     }
+}
+
+/// Lines of a child's stdout, delivered as they arrive.
+#[cfg(target_os = "linux")]
+fn lines_from(stdout: std::process::ChildStdout) -> std::sync::mpsc::Receiver<String> {
+    let (send, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(stdout)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if send.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    lines
+}
+
+#[cfg(target_os = "linux")]
+fn expect_line(lines: &std::sync::mpsc::Receiver<String>, expected: &str) {
+    let line = lines
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap_or_else(|error| panic!("waiting for `{expected}`: {error}"));
+    assert_eq!(line, expected);
 }
 
 #[cfg(target_os = "linux")]
@@ -1137,24 +1169,31 @@ fn cleanup_script_only_signals_verified_checkout_processes() {
 
     let server_binary = checkout.join("terraphim_server");
     copy_test_server(shell, &server_binary);
-    let mut matching = TestProcess::spawn(
-        &server_binary,
-        &nested,
-        "trap 'exit 0' TERM; while :; do sleep 1; done",
-    );
-    let mut other_checkout = TestProcess::spawn(
-        &server_binary,
-        &other,
-        "trap 'exit 0' TERM; while :; do sleep 1; done",
-    );
+    let mut matching = TestProcess::spawn(&server_binary, &nested, "trap 'exit 0' TERM; read -r _");
+    let mut other_checkout =
+        TestProcess::spawn(&server_binary, &other, "trap 'exit 0' TERM; read -r _");
+    let marker = temp.path().join("replaced-marker");
+    std::fs::write(&marker, "replaced\n").expect("write replacement marker");
     let mut replaced = TestProcess::spawn(
         &server_binary,
         &checkout,
-        "trap 'exec /bin/sleep 30' USR1; while :; do sleep 1; done",
+        &format!(
+            "trap 'exec /bin/cat \"{}\" -' USR1; echo armed; read -r _",
+            marker.display()
+        ),
     );
+    let replaced_lines = lines_from(replaced.0.stdout.take().expect("piped stdout"));
+    expect_line(&replaced_lines, "armed");
     let replaced_pid = replaced.id();
 
     let barrier = temp.path().join("barrier");
+    // The script writes to `.scanned`; as a FIFO, that write is the event.
+    let scanned = barrier.with_extension("scanned");
+    let made = Command::new("mkfifo")
+        .arg(&scanned)
+        .status()
+        .expect("run mkfifo");
+    assert!(made.success(), "mkfifo failed: {made}");
     let mut cleanup = TestProcess(
         Command::new("bash")
             .arg(root.join("scripts/ci/cleanup_terraphim_servers.sh"))
@@ -1164,12 +1203,15 @@ fn cleanup_script_only_signals_verified_checkout_processes() {
             .expect("run cleanup script"),
     );
 
-    let scanned = barrier.with_extension("scanned");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !scanned.exists() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert!(scanned.exists(), "cleanup did not reach scan barrier");
+    let (reached, barrier_reached) = std::sync::mpsc::channel();
+    let fifo = scanned.clone();
+    std::thread::spawn(move || {
+        let _ = reached.send(std::fs::read(fifo));
+    });
+    barrier_reached
+        .recv_timeout(Duration::from_secs(5))
+        .expect("cleanup did not reach scan barrier")
+        .expect("read scan barrier");
 
     // Keep the same PID while replacing its executable. The scan snapshot must
     // therefore reject it before signalling, independently of PID allocation.
@@ -1178,22 +1220,15 @@ fn cleanup_script_only_signals_verified_checkout_processes() {
         .status()
         .expect("request in-place process replacement");
     assert!(signal_status.success(), "failed to request replacement");
-    let replacement_deadline = Instant::now() + Duration::from_secs(5);
-    while std::fs::read_link(format!("/proc/{replaced_pid}/exe"))
-        .is_ok_and(|path| path == server_binary)
-        && Instant::now() < replacement_deadline
-    {
-        thread::sleep(Duration::from_millis(10));
-    }
+    expect_line(&replaced_lines, "replaced");
     let replacement_exe = std::fs::read_link(format!("/proc/{replaced_pid}/exe"))
         .expect("replacement process remains alive");
-    // Compare the resolved targets: `/bin/sleep` is a symlink to
+    // Compare the resolved targets: `/bin/cat` is a symlink to
     // `/usr/bin/sleep` on some distributions and a real file on others, and
     // `/proc/<pid>/exe` always names the resolved file. Refs #498.
     assert_eq!(
         std::fs::canonicalize(&replacement_exe).unwrap_or(replacement_exe.clone()),
-        std::fs::canonicalize("/bin/sleep")
-            .unwrap_or_else(|_| Path::new("/bin/sleep").to_path_buf()),
+        std::fs::canonicalize("/bin/cat").unwrap_or_else(|_| Path::new("/bin/cat").to_path_buf()),
         "controlled process did not replace its executable"
     );
     std::fs::write(barrier.with_extension("continue"), b"").expect("release cleanup barrier");
@@ -1808,9 +1843,9 @@ struct UnsafeSite {
 const KNOWN_UNSAFE_SITES: &[UnsafeSite] = &[
     UnsafeSite {
         // The libc FFI the test server helper needs: one `unsafe extern`
-        // block and six `unsafe` expressions.
+        // block and four `unsafe` expressions.
         file: "crates/terraphim_agent/tests/support/server_process.rs",
-        count: 7,
+        count: 5,
     },
     UnsafeSite {
         // The fork regression needs POSIX FFI in its separate integration-test

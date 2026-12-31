@@ -2,12 +2,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use anyhow::Result;
 use serial_test::serial;
 use std::str;
-use std::thread;
-use std::time::Duration;
 
 mod support;
 use support::binary::{server_binary_path, skip_without_server};
@@ -99,41 +98,8 @@ async fn start_test_server() -> Result<Option<(ServerProcessGuard, String)>> {
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
     apply_hermetic_env(&mut server_cmd)?;
-    let mut server = ServerProcessGuard::spawn(&mut server_cmd)?;
-
-    // Wait for server to be ready
-    let client = reqwest::Client::new();
-    let health_url = format!("{}/health", server_url);
-
-    // CI/macOS can be slow to compile+boot the server the first time.
-    // Use a larger timeout to avoid flaky failures.
-    for attempt in 1..=120 {
-        thread::sleep(Duration::from_secs(1));
-
-        match client.get(&health_url).send().await {
-            Ok(response) if response.status().is_success() => {
-                println!("Server ready after {} seconds", attempt);
-                return Ok(Some((server, server_url)));
-            }
-            Ok(_) => {}
-            Err(_) => {}
-        }
-
-        match server.try_wait() {
-            Ok(Some(status)) => {
-                return Err(anyhow::anyhow!(
-                    "Server exited early with status: {}",
-                    status
-                ));
-            }
-            Ok(None) => {}
-            Err(e) => return Err(anyhow::anyhow!("Error checking server status: {}", e)),
-        }
-    }
-
-    Err(anyhow::anyhow!(
-        "Server failed to become ready within 120 seconds"
-    ))
+    let server = ServerProcessGuard::spawn_ready(&mut server_cmd, port, Duration::from_secs(120))?;
+    Ok(Some((server, server_url)))
 }
 
 /// Run TUI command in offline mode (using pre-built binary, not `cargo run`)
@@ -338,9 +304,6 @@ async fn test_end_to_end_server_workflow() -> Result<()> {
         return Ok(());
     };
 
-    // Give server time to initialize
-    thread::sleep(Duration::from_secs(3));
-
     // 1. Check server config
     let (config_stdout, _, config_code) = run_server_command(&server_url, &["config", "show"])?;
     assert_eq!(config_code, 0, "Server config check should succeed");
@@ -514,20 +477,17 @@ async fn test_end_to_end_server_workflow() -> Result<()> {
     //
     // Steps 3-7 may have started server-side background work (KG indexing,
     // thesaurus persistence) that briefly contends on the config mutex. The
-    // CLI's own get_config + update_selected_role both touch that lock. Give
-    // the server a few seconds to drain, and retry once on a network timeout.
-    thread::sleep(Duration::from_secs(5));
+    // CLI's own get_config + update_selected_role both touch that lock, so
+    // retry once on a network timeout; the retry itself queues on the lock.
 
     let (mut set_stdout, mut set_stderr, mut set_code) =
         run_server_command(&server_url, &["roles", "select", &selected_role])?;
 
     if set_code != 0 && set_stderr.contains("timed out") {
         eprintln!(
-            "roles select timed out; waiting 10s for server to settle and retrying once. \
-             stderr was: {}",
+            "roles select timed out; retrying once. stderr was: {}",
             set_stderr
         );
-        thread::sleep(Duration::from_secs(10));
         let retry = run_server_command(&server_url, &["roles", "select", &selected_role])?;
         set_stdout = retry.0;
         set_stderr = retry.1;
@@ -559,7 +519,6 @@ async fn test_offline_vs_server_mode_comparison() -> Result<()> {
     let Some((server, server_url)) = start_test_server().await? else {
         return Ok(());
     };
-    thread::sleep(Duration::from_secs(2));
 
     // Test the same commands in both modes and compare behavior
     let test_commands = vec![
@@ -843,7 +802,6 @@ async fn test_full_feature_matrix() -> Result<()> {
 
     // Test server mode if available
     if let Some((server, server_url)) = server_info {
-        thread::sleep(Duration::from_secs(2));
         println!("Testing mode: server");
 
         let server_tests = vec![

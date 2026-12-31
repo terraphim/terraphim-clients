@@ -46,7 +46,7 @@ terraphim_agent_evolution = { version = "=3.1.2" }
 # fs-traversal: registry terraphim_config 1.20.2 imports parse_markdown_directives_dir, which automata 1.21.1+ gates behind it.
 terraphim_automata = { version = "=3.1.2", features = ["fs-traversal"] }
 terraphim_rolegraph = { version = "=3.1.2" }
-terraphim_hooks = { path = "../terraphim_hooks", version = "=3.1.4" }
+terraphim_hooks = { path = "../terraphim_hooks", version = "=3.1.5" }
 terraphim_middleware = { version = "=3.1.2", optional = true }
 
 [dev-dependencies]

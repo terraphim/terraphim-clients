@@ -14,7 +14,6 @@ mod host_isolation;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::thread;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -188,30 +187,8 @@ async fn start_test_server() -> Result<Option<(ServerProcessGuard, String)>> {
         .env("RUST_LOG", "warn")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut server = ServerProcessGuard::spawn(&mut command)?;
-
-    // Wait for server to be ready
-    let client = reqwest::Client::new();
-    let health_url = format!("{}/health", server_url);
-
-    // Allow up to 15 seconds for server to start (pre-built automata should be fast)
-    for attempt in 1..=15 {
-        thread::sleep(Duration::from_secs(1));
-
-        match client.get(&health_url).send().await {
-            Ok(response) if response.status().is_success() => {
-                println!("✓ Server ready after {} seconds", attempt);
-                return Ok(Some((server, server_url)));
-            }
-            _ => {}
-        }
-
-        if let Ok(Some(status)) = server.try_wait() {
-            return Err(anyhow::anyhow!("Server exited early: {}", status));
-        }
-    }
-
-    Err(anyhow::anyhow!("Server failed to start within 15s"))
+    let server = ServerProcessGuard::spawn_ready(&mut command, port, Duration::from_secs(15))?;
+    Ok(Some((server, server_url)))
 }
 
 /// Search via SERVER mode (HTTP API)
@@ -222,7 +199,6 @@ async fn search_via_server(
 ) -> Result<Vec<NormalizedResult>> {
     // Switch role
     client.switch_role(role).await?;
-    thread::sleep(Duration::from_millis(300));
 
     // Search via API
     let search_query = SearchQuery {
@@ -408,9 +384,6 @@ async fn test_cross_mode_consistency() -> Result<()> {
     };
     let client = ApiClient::new(&server_url);
 
-    // Wait for server to fully initialize (rolegraph building, document indexing)
-    thread::sleep(Duration::from_secs(5));
-
     // Test queries for both roles using fixtures/haystack
     // Note: TerraphimGraph role (Terraphim Engineer) is skipped here due to
     // heavy server-side processing that causes timeouts. It's tested separately
@@ -429,9 +402,6 @@ async fn test_cross_mode_consistency() -> Result<()> {
         // Search via Server (API)
         let server_results = search_via_server(&client, query, role).await?;
         println!("  Server mode: {} results", server_results.len());
-
-        // Allow server to complete any background processing before CLI test
-        thread::sleep(Duration::from_millis(500));
 
         // Search via CLI
         let cli_results = search_via_cli(&server_url, query, role)?;
@@ -525,9 +495,6 @@ async fn test_mode_specific_verification() -> Result<()> {
     };
     let client = ApiClient::new(&server_url);
 
-    // Wait for server to fully initialize (rolegraph building, document indexing)
-    thread::sleep(Duration::from_secs(5));
-
     let query = "terraphim";
     let role = "Default"; // Use Default for reliable results with fixtures data
 
@@ -599,9 +566,6 @@ async fn test_role_consistency_across_modes() -> Result<()> {
     };
     let client = ApiClient::new(&server_url);
 
-    // Wait for server's HTTP listener to be ready
-    thread::sleep(Duration::from_secs(5));
-
     let query = "rust";
     let roles = vec!["Terraphim Engineer", "Default", "Quickwit Logs"];
 
@@ -613,7 +577,6 @@ async fn test_role_consistency_across_modes() -> Result<()> {
     // warm-up pays that one-time cost; its results are discarded.
     for warm_role in &roles {
         client.switch_role(warm_role).await?;
-        thread::sleep(Duration::from_millis(300));
         let warmup = SearchQuery {
             search_term: NormalizedTermValue::new(query.to_string()),
             search_terms: None,
@@ -636,7 +599,6 @@ async fn test_role_consistency_across_modes() -> Result<()> {
 
         // Set role via server
         client.switch_role(role).await?;
-        thread::sleep(Duration::from_millis(300));
 
         // Search via server
         let server_results = search_via_server(&client, query, role).await?;

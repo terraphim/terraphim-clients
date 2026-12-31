@@ -8,7 +8,7 @@ use std::process::Command;
 
 use terraphim_types::procedure::CapturedProcedure;
 
-use crate::guard_patterns::{CommandGuard, GuardDecision};
+use crate::guard_patterns::{CommandGuard, GuardDecision, op_inject_only_from_env};
 
 /// Outcome of executing a single procedure step.
 #[derive(Debug, Clone)]
@@ -43,7 +43,7 @@ pub fn replay_procedure(
     procedure: &CapturedProcedure,
     dry_run: bool,
 ) -> Result<ReplayResult, std::io::Error> {
-    let guard = CommandGuard::new();
+    let guard = CommandGuard::new().with_op_inject_only(op_inject_only_from_env());
     let mut outcomes: Vec<(u32, StepOutcome)> = Vec::new();
     let mut overall_success = true;
 

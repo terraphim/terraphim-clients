@@ -1,0 +1,7 @@
+spawn("while :; do sleep 1; done");
+write("#!/bin/sh\nsleep 5\n");
+spawn("sleep .5");
+spawn("sleep \"$retry_delay\"");
+spawn(r#"sleep "${delay}""#);
+spawn("sleep $(duration)");
+spawn("sleep `duration`");

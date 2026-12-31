@@ -44,6 +44,10 @@ fn write_guard_stub(dir: &Path, name: &str, script: &str) -> PathBuf {
 
 /// Run the hook with the given guard program and return (exit code, stdout).
 fn run_hook(guard_program: &Path, command: &str) -> (i32, String) {
+    run_hook_with_env(guard_program, command, &[])
+}
+
+fn run_hook_with_env(guard_program: &Path, command: &str, env: &[(&str, &str)]) -> (i32, String) {
     let payload = format!(
         r#"{{"tool_name": "Bash", "tool_input": {{"command": "{}"}}}}"#,
         command
@@ -57,6 +61,7 @@ fn run_hook(guard_program: &Path, command: &str) -> (i32, String) {
             "--guard-program",
             guard_program.to_str().expect("utf8 path"),
         ])
+        .envs(env.iter().copied())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -203,6 +208,21 @@ fn a_block_decision_still_blocks_the_call() {
 }
 
 /// A guard that allows lets the call through.
+/// The hook starts the real guard, which must see the setting of the hook.
+#[test]
+fn the_hook_passes_the_op_rule_setting_to_the_guard() {
+    let guard = Path::new(env!("CARGO_BIN_EXE_terraphim-agent"));
+    let command = "op read op://fake/test/token";
+
+    let (code, stdout) = run_hook(guard, command);
+    assert_eq!(code, 0);
+    assert_ne!(decision(&stdout).as_deref(), Some("deny"), "{stdout}");
+
+    let on = [("TERRAPHIM_GUARD_OP_INJECT_ONLY", "1")];
+    let (_, stdout) = run_hook_with_env(guard, command, &on);
+    assert_eq!(decision(&stdout).as_deref(), Some("deny"), "{stdout}");
+}
+
 #[test]
 fn an_allow_decision_lets_the_call_through() {
     let dir = TempDir::new().expect("tempdir");

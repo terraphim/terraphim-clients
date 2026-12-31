@@ -14,9 +14,18 @@ fn agent_binary() -> &'static str {
 }
 
 fn run_guard(args: &[&str], stdin_payload: Option<&str>) -> (i32, String, String) {
+    run_guard_with_env(args, stdin_payload, &[])
+}
+
+fn run_guard_with_env(
+    args: &[&str],
+    stdin_payload: Option<&str>,
+    env: &[(&str, &str)],
+) -> (i32, String, String) {
     let tmp = tempfile::tempdir().expect("create temp dir");
     let mut cmd = host_isolation::isolated_command(agent_binary());
     cmd.arg("guard").args(args).current_dir(tmp.path());
+    cmd.envs(env.iter().copied());
     if stdin_payload.is_some() {
         cmd.stdin(Stdio::piped());
     }
@@ -34,6 +43,42 @@ fn run_guard(args: &[&str], stdin_payload: Option<&str>) -> (i32, String, String
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     (output.status.code().unwrap_or(-1), stdout, stderr)
+}
+
+#[test]
+fn skill_scan_reports_only_line_numbers_and_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("SKILL.md");
+    std::fs::write(&path, "Use `op inject`.\nRun `op read fake-value`.").unwrap();
+    let (code, stdout, stderr) = run_guard(&["--skill", path.to_str().unwrap(), "--json"], None);
+    assert_eq!(code, 1);
+    assert!(!stdout.contains("fake-value") && !stderr.contains("fake-value"));
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["lines"], serde_json::json!([2]));
+}
+
+#[test]
+fn the_op_rule_applies_only_when_the_host_turns_it_on() {
+    let command = Some("op read op://fake/test/token");
+    for env in [&[][..], &[("TERRAPHIM_GUARD_OP_INJECT_ONLY", "0")][..]] {
+        let (code, stdout, stderr) = run_guard_with_env(&["--json"], command, env);
+        assert_eq!(code, 0, "{env:?}: {stderr}");
+        let result: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+        assert_eq!(result["decision"], "allow", "{env:?}");
+    }
+
+    let on = [("TERRAPHIM_GUARD_OP_INJECT_ONLY", "1")];
+    // With `--json` the decision is in the output, and the exit code stays 0.
+    let (code, stdout, stderr) = run_guard_with_env(&["--json"], command, &on);
+    assert_eq!(code, 0, "{stderr}");
+    let result: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(result["decision"], "block");
+    assert!(!stdout.contains("fake/test") && !stderr.contains("fake/test"));
+
+    let (code, stdout, stderr) = run_guard_with_env(&[], command, &on);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("BLOCKED"), "{stderr}");
+    assert!(!stdout.contains("fake/test") && !stderr.contains("fake/test"));
 }
 
 #[test]
@@ -314,4 +359,45 @@ fn safe_spellings_stay_allowed() {
             "{command:?} is not destructive and must stay allowed: {stdout}"
         );
     }
+}
+
+#[test]
+fn skill_scan_walks_a_directory_and_skips_the_memory_helpers() {
+    let dir = tempfile::tempdir().unwrap();
+    let skill = dir.path().join("skill");
+    std::fs::create_dir(&skill).unwrap();
+    std::fs::write(skill.join("SKILL.md"), "Never use `op read`.").unwrap();
+    std::fs::write(skill.join("op-mem.sh"), "op inject >\"$secrets\"\n").unwrap();
+    let (code, _, stderr) = run_guard(&["--skill", dir.path().to_str().unwrap()], None);
+    assert_eq!(code, 0, "{stderr}");
+
+    std::fs::write(skill.join("fetch.sh"), "#!/bin/sh\nop read op://fake/i/f\n").unwrap();
+    let (code, stdout, _) = run_guard(&["--skill", dir.path().to_str().unwrap(), "--json"], None);
+    assert_eq!(code, 1);
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["files"][0]["lines"], serde_json::json!([2]));
+    assert_eq!(report["files"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+#[cfg(unix)]
+fn scripts_get_no_prose_exemptions_and_linked_directories_are_scanned() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("outside");
+    let skills = dir.path().join("skills");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::create_dir(&skills).unwrap();
+    std::fs::write(
+        outside.join("fetch.sh"),
+        "# Never print the token\nTOKEN=$(op read ref)\nssh host '\n  op read ref\n'\n# op read in a comment\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&outside, skills.join("linked")).unwrap();
+    std::os::unix::fs::symlink(&skills, outside.join("cycle")).unwrap();
+
+    let (code, stdout, stderr) = run_guard(&["--skill", skills.to_str().unwrap(), "--json"], None);
+    assert_eq!(code, 1, "{stderr}");
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["files"].as_array().unwrap().len(), 1);
+    assert_eq!(report["files"][0]["lines"], serde_json::json!([2, 3]));
 }

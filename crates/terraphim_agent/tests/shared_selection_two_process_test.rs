@@ -23,19 +23,24 @@
 //!
 //! The survival check is shared with a planted negative that needs no server
 //! and runs in every CI: two processes doing a whole-file read-modify-write of
-//! the selection, ordered by barrier files so both read before either writes,
+//! the selection, ordered through their pipes so both read before either writes,
 //! must lose a change, and the check must report it; the same two writers
 //! writing only their own field must both survive.
 
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc;
 use std::time::Duration;
-use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use terraphim_persistence::selection::SelectionFile;
+
+#[path = "support/server_process.rs"]
+mod server_process;
+use server_process::ServerProcessGuard;
 
 const API_KEY: &str = "two-process-test-key-0123456789abcdef";
 
@@ -248,64 +253,34 @@ fn loopback_http_client() -> reqwest::blocking::Client {
 }
 
 struct Server {
-    child: Child,
+    process: ServerProcessGuard,
     base: String,
-    log: PathBuf,
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 impl Server {
     fn start(host: &Host, bin: &Path) -> Result<Self> {
         let port = portpicker::pick_unused_port().context("free port")?;
-        let log = host.path().join("server.log");
-        let log_file = std::fs::File::create(&log)?;
-        let child = host
-            .command(bin)
+        let mut command = host.command(bin);
+        command
             .arg("--config")
             .arg(host.path().join("server-roles.json"))
             .env("TERRAPHIM_SERVER_HOSTNAME", format!("127.0.0.1:{port}"))
             .env("TERRAPHIM_SERVER_API_KEY", API_KEY)
             .stdout(Stdio::null())
-            .stderr(log_file)
-            .spawn()
-            .context("spawn terraphim_server")?;
-        let mut server = Self {
-            child,
+            .stderr(Stdio::piped());
+        Ok(Self {
+            process: ServerProcessGuard::spawn_ready(&mut command, port, Duration::from_secs(60))
+                .context("start terraphim_server")?,
             base: format!("http://127.0.0.1:{port}"),
-            log,
-        };
-        let client = loopback_http_client();
-        for _ in 0..240 {
-            if let Some(status) = server.child.try_wait()? {
-                bail!(
-                    "terraphim_server exited early ({status}):\n{}",
-                    server.log_text()
-                );
-            }
-            if client
-                .get(format!("{}/health", server.base))
-                .send()
-                .is_ok_and(|r| r.status().is_success())
-            {
-                return Ok(server);
-            }
-            std::thread::sleep(Duration::from_millis(250));
-        }
-        bail!("terraphim_server not ready:\n{}", server.log_text())
+        })
     }
 
     fn log_text(&self) -> String {
-        std::fs::read_to_string(&self.log).unwrap_or_default()
+        self.process.output_tail()
     }
 
     fn still_up(&mut self) -> Result<()> {
-        if let Some(status) = self.child.try_wait()? {
+        if let Some(status) = self.process.wait_exit(Duration::ZERO) {
             bail!("terraphim_server exited ({status}):\n{}", self.log_text());
         }
         Ok(())
@@ -512,7 +487,7 @@ fn cli_and_server_share_the_store_and_the_role_selection() -> Result<()> {
 }
 
 // The planted negative. Two processes write different fields of one
-// selection, ordered by barrier files so that both read before either
+// selection, ordered through their pipes so that both read before either
 // writes. Writing back the whole selection (the 1.x selection.json
 // read-modify-write) must lose the first change, and `both_survive` must say
 // so; writing only one's own field (the 3.0 selection) keeps both.
@@ -520,18 +495,23 @@ fn cli_and_server_share_the_store_and_the_role_selection() -> Result<()> {
 const ENV_DIR: &str = "TWO_PROCESS_SELECTION_DIR";
 const ENV_FIELD: &str = "TWO_PROCESS_SELECTION_FIELD";
 const ENV_MODE: &str = "TWO_PROCESS_SELECTION_MODE";
+const BARRIER_PREFIX: &str = "selection-barrier:";
 const DIGEST: &str = "0000000000000000000000000000000000000000000000000000000000000001";
 
-fn wait_for(path: &Path) -> Result<()> {
-    let start = Instant::now();
-    while !path.exists() {
-        ensure!(
-            start.elapsed() < Duration::from_secs(60),
-            "deadlock guard: {} never appeared",
-            path.display()
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+/// Tell the parent how far this writer has got. Written straight to stderr,
+/// which the test harness does not capture.
+fn report(step: &str) -> Result<()> {
+    std::io::stderr().write_all(format!("{BARRIER_PREFIX}{step}\n").as_bytes())?;
+    Ok(())
+}
+
+/// Block until the parent releases this writer.
+fn await_release() -> Result<()> {
+    let mut line = String::new();
+    ensure!(
+        std::io::stdin().read_line(&mut line)? > 0,
+        "the parent closed the barrier before releasing this writer"
+    );
     Ok(())
 }
 
@@ -551,18 +531,13 @@ fn child_selection_writer() -> Result<()> {
     let dir = PathBuf::from(dir);
     let field = std::env::var(ENV_FIELD)?;
     let whole_file = std::env::var(ENV_MODE)? == "whole-file";
-    let barriers = dir.join("barriers");
     let selection = SelectionFile::new(dir.join("selection"));
-    let other = if field == "role" { "project" } else { "role" };
 
     // Read: the whole selection as this process sees it.
     let mut role = selection.role()?;
     let mut project = selection.project(DIGEST)?;
-    std::fs::write(barriers.join(format!("{field}-read")), b"")?;
-    wait_for(&barriers.join(format!("{other}-read")))?;
-    if field == "project" {
-        wait_for(&barriers.join("role-wrote"))?;
-    }
+    report("read")?;
+    await_release()?;
 
     // Modify, then write.
     if field == "role" {
@@ -579,33 +554,86 @@ fn child_selection_writer() -> Result<()> {
             None => selection.clear_project(DIGEST)?,
         }
     }
-    std::fs::write(barriers.join(format!("{field}-wrote")), b"")?;
-    Ok(())
+    report("wrote")
+}
+
+/// A spawned writer, its release pipe and its progress reports.
+struct Writer {
+    child: Child,
+    release: ChildStdin,
+    steps: mpsc::Receiver<String>,
+}
+
+impl Writer {
+    fn spawn(dir: &Path, field: &str, mode: &str) -> Result<Self> {
+        let mut child = Command::new(std::env::current_exe()?)
+            .args(["--exact", "child_selection_writer"])
+            .env(ENV_DIR, dir)
+            .env(ENV_FIELD, field)
+            .env(ENV_MODE, mode)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("spawn a writer")?;
+        let release = child.stdin.take().context("piped stdin")?;
+        let stderr = child.stderr.take().context("piped stderr")?;
+        let (send, steps) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if let Some(step) = line.strip_prefix(BARRIER_PREFIX) {
+                    if send.send(step.to_string()).is_err() {
+                        break;
+                    }
+                } else {
+                    eprintln!("{line}");
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            release,
+            steps,
+        })
+    }
+
+    fn reached(&self, step: &str) -> Result<()> {
+        let got = self
+            .steps
+            .recv_timeout(Duration::from_secs(60))
+            .with_context(|| format!("deadlock guard: a writer never reported `{step}`"))?;
+        ensure!(got == step, "a writer reported `{got}`, not `{step}`");
+        Ok(())
+    }
+
+    fn release(&mut self) -> Result<()> {
+        self.release.write_all(b"go\n")?;
+        Ok(())
+    }
+
+    fn finish(mut self, mode: &str) -> Result<()> {
+        self.reached("wrote")?;
+        ensure!(self.child.wait()?.success(), "a {mode} writer failed");
+        Ok(())
+    }
 }
 
 /// Runs the two writers in `mode` on a fresh selection whose role is
 /// Engineer and whose project has no choice; returns the selection.
 fn two_writers(mode: &str) -> Result<(tempfile::TempDir, SelectionFile)> {
     let dir = tempfile::tempdir()?;
-    std::fs::create_dir_all(dir.path().join("barriers"))?;
     let selection = SelectionFile::new(dir.path().join("selection"));
     selection.set_role(Some("Engineer"))?;
-    let children: Vec<Child> = ["role", "project"]
-        .iter()
-        .map(|field| {
-            Command::new(std::env::current_exe()?)
-                .args(["--exact", "child_selection_writer"])
-                .env(ENV_DIR, dir.path())
-                .env(ENV_FIELD, field)
-                .env(ENV_MODE, mode)
-                .stdout(Stdio::null())
-                .spawn()
-                .context("spawn a writer")
-        })
-        .collect::<Result<_>>()?;
-    for mut child in children {
-        ensure!(child.wait()?.success(), "a {mode} writer failed");
-    }
+
+    let mut role = Writer::spawn(dir.path(), "role", mode)?;
+    let mut project = Writer::spawn(dir.path(), "project", mode)?;
+    // Both read before either writes; the role writer writes first.
+    role.reached("read")?;
+    project.reached("read")?;
+    role.release()?;
+    role.finish(mode)?;
+    project.release()?;
+    project.finish(mode)?;
     Ok((dir, selection))
 }
 

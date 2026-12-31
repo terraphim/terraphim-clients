@@ -3,7 +3,6 @@ mod host_isolation;
 
 use std::time::Duration;
 
-use anyhow::Result;
 use serial_test::serial;
 use terraphim_agent::client::{ApiClient, ChatResponse, ConfigResponse, SearchResponse};
 use terraphim_types::{Layer, NormalizedTermValue, RoleName, SearchQuery};
@@ -16,19 +15,6 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 async fn is_server_running() -> bool {
     let client = ApiClient::new(TEST_SERVER_URL);
     client.health().await.is_ok()
-}
-
-/// Test helper to wait for server startup
-#[allow(dead_code)]
-async fn wait_for_server() -> Result<()> {
-    let max_attempts = 30;
-    for _ in 0..max_attempts {
-        if is_server_running().await {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(1000)).await;
-    }
-    anyhow::bail!("Server did not start within timeout")
 }
 
 #[tokio::test]

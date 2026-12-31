@@ -105,10 +105,17 @@ it runs. Pass `--explain` to see the per-stage evaluation trace.
 
 | # | Stage         | Decision when matched |
 |---|---------------|-----------------------|
-| 1 | Allowlist     | `Allow`               |
-| 2 | Destructive   | `Block`               |
-| 3 | Suspicious    | `Sandbox`             |
-| 4 | Default       | `Allow`               |
+| 1 | 1Password (*) | `Block`               |
+| 2 | Allowlist     | `Allow`               |
+| 3 | Destructive   | `Block`               |
+| 4 | Suspicious    | `Sandbox`             |
+| 5 | Default       | `Allow`               |
+
+(*) The 1Password stage is off by default. Set `TERRAPHIM_GUARD_OP_INJECT_ONLY=1` in
+the environment of the guard or the hook to turn it on. It then allows only
+`op inject` into memory or a consumer, and the allowlist cannot override it.
+`guard --skill <file-or-directory>` checks skills for the same rule. See
+[`docs/engineering/1password-secrets.md`](../../docs/engineering/1password-secrets.md).
 
 The allowlist contains paths that the user has explicitly opted into
 (recursive delete in `/tmp/`, `/var/folders/`, etc.), so a destructive
@@ -198,6 +205,7 @@ terraphim-agent librarian --host HOST --sources SOURCES harvest STORE RUN
 terraphim-agent librarian --host HOST --sources SOURCES gate STORE PROPOSALS RUN
 terraphim-agent librarian --host HOST --sources SOURCES status PROPOSALS RUN
 terraphim-agent librarian --host HOST --sources SOURCES apply STORE PROPOSALS RUN
+terraphim-agent librarian --host HOST --sources SOURCES audit STORE REVISION --since OLDER
 ```
 
 `HOST` is a program that holds the source text and the checks that depend on it. The agent runs `HOST host SOURCES` and exchanges one JSON value per line. The host first writes one line:
@@ -208,7 +216,77 @@ terraphim-agent librarian --host HOST --sources SOURCES apply STORE PROPOSALS RU
 
 `prompt` is the hash of the current judge prompt, and `prompts` names the operations that use another one. The agent then sends `{"check": LAYER}` or `{"harvest": LAYER}`. The host answers a check with `{"alarms": [...], "unchecked": [...]}` and a harvest with a list of candidates. If the host stops, the command fails and the store is unchanged.
 
-With `--robot` or `--format json`, each action prints one JSON envelope: the candidate counts, the gate report, the states, or the applied revision.
+With `--robot` or `--format json`, each action prints one JSON envelope.
+
+### Read-only revision audit
+
+Pass the full revision ID. The audit checks stored quotations against current units and runs the host's whole-layer check. It reports failures, unchecked sources, possible conflicts and suggestions. Each distinct host message produces one category entry. The audit compares messages privately and omits their text. The audit writes no files. Optional `--since` compares the two revisions against the same current sources. The JSON `comparison` lists findings that appeared or cleared. It is null for a single revision.
+
+The host can add an `audit` object to its first line, with shared unit policy and revision-specific facts. All fields are optional. Missing revision metadata and absent approval hashes are reported as unchecked. Non-public source or citation contexts are treated as inaccessible.
+
+```json
+{"audit":{
+  "inaccessible":["locked-unit"],
+  "links":{"s-1":"https://example.org/source"},
+  "revisions":{"0123456789abcdef":{
+  "roots":["widget"],
+  "superseded":["norm:old"],
+  "claims":{"norm:old":{"subject":"limit","period":"2020","value":"14 days"}}
+}}}}
+```
+
+Use layer identifiers prefixed with `concept:`, `norm:`, `threshold:`, `event:` or `requirement:` for claims and supersession. Roots use bare concept IDs. Supply canonical subject, period and value strings. Different values raise a possible conflict only when subject, source context and non-empty period match. Age alone has no effect. The optional `approved_sha256` maps unit IDs to lowercase SHA-256 digests of the approved UTF-8 unit text, allowing detection of edits outside the quoted span.
+
+Mark withheld units as inaccessible. Otherwise an absent unit counts as missing. Only explicitly supplied HTTPS links for accessible public sources appear. Layer IDs are reviewer-visible. The audit omits source text and claim values.
+
+### Public-news vocabulary (`librarian news`)
+
+`librarian news` is a host built into the binary: no `--host` program is needed. It takes over from `news_librarian.py`, with the same command names and record file names; the differences are listed below. It exists on Unix only: other targets have no `news` subcommand, and there `librarian --host ... apply` takes no store lock. It needs `git` and `terraphim-grep` (`TERRAPHIM_GREP_BIN` overrides the one on `PATH`), and `TERRAPHIM_AGENT_BIN` overrides the agent used for vocabulary matching, which is otherwise the running binary.
+
+```bash
+terraphim-agent librarian news collect --run RUN --digest news.json
+terraphim-agent librarian news detect  --run RUN
+terraphim-agent librarian news check   --run RUN --proposals RUN/proposals.json
+terraphim-agent librarian news gate    --run RUN --proposals RUN/proposals.json
+terraphim-agent librarian news propose --run RUN --proposals RUN/proposals.json --by pr-review:NAME
+```
+
+`inspect`, `preview`, `apply` and `export` complete the set. Run from the repository, or pass `--repo`. A `roles.json` or `vocabulary.json` in its `automation/news-librarian/` overrides the built-in copy.
+
+Behaviour of `propose` on a rerun:
+
+- A proposal added since the last run gets a default decision. A deleted entry rejects its proposal.
+- `human.yaml` is generated. An edited copy is refused: change `pr-decisions.json`.
+- A run whose revision is on `main` or `master` (local or `origin`) is final. Only refs already in the local repository are seen, so fetch first.
+- A revision is removed only if it is an intact child of the base and this run's `applied.jsonl` records creating it. Otherwise nothing changes and you reconcile it by hand.
+- An unchanged apply keeps its original record, time included.
+- Warnings from earlier runs are kept, marked, only while their proposal is unchanged.
+- If another vocabulary change merged first, start a fresh run folder against the new `HEAD`.
+
+Publication (`propose` and `export`):
+
+- `--run`, `--store` and `--out` must be disjoint folders, after links and `..` are resolved.
+- `propose`, `export` and `apply` (including `librarian --host ... apply`) lock the store folder, and `news apply` holds it from before it reads the run until the revision is written; it verifies and applies a private copy of the run's `units.json`, `human.yaml`, `gate.json`, `verdicts.jsonl` and the proposals. A second one is refused, not queued. The Python tool, editors, `git` and other programs take no lock. A change that they make to those files before the final comparison stops the apply; one made after it is not applied and stays in the run folder, so `applied.jsonl`, not `human.yaml`, says what was approved. `propose` refuses if `HEAD` moved while it was working.
+- `export` and `propose` build folders aside and swap them in, keeping unrelated files.
+- What is being replaced is recorded in `publish-journal.json` in the store. The commit point is that journal being marked committed, after `HEAD` is written. An earlier failure or interrupted process is rolled back, and a later one is cleaned up, by the next `check`, `gate`, `apply`, `propose` or `export` on that store. Between the two a folder may be briefly absent.
+- If a rollback cannot finish, the journal and the backups (`.NAME-publish-*` beside each folder) are kept and the error names them.
+- If old files cannot be removed after the commit, `propose` and `export` succeed and list them in `cleanup_pending`; later commands refuse until they are removed.
+- A replaced revision is removed only while `HEAD` is still the committed one, the revision is intact with the same parent, nothing is built on it, and the run folder as it was records creating it (`pr-state.json` and `applied.jsonl`). Otherwise it is kept and reported as pending. Reconcile the store by hand, then delete `publish-journal.json` and the `.NAME-publish-*` folders it names.
+- Rollback removes a revision only if this publication installed it, shown by a `transaction` mark inside the revision folder. A revision that was already there is kept.
+- Recovery treats only a missing file as absent. What a failure keeps depends on the commit:
+  - Before the commit, a rollback that cannot finish (including a folder that cannot be inspected) stops and keeps the journal and every backup that it has not yet restored.
+  - After the commit, cleanup keeps the journal and whatever it could not remove, and still removes the other backups, which are then gone. While a revision removal is pending, the backup of the run folder is kept too, as its evidence.
+- A backup is removed with its `transaction` mark last. One that holds files but has lost its mark is kept and reported, with the journal.
+- `news apply` writes what its record will say to `apply-pending.json` in the store before it commits. The file names the revision that the application is to create. If it is interrupted, or `applied.jsonl` cannot be written, the next command that locks the store writes the record if `HEAD` is that revision, or drops it if `HEAD` has not moved; commands are refused until the record can be written. With any other `HEAD`, a human checks the store, records the line by hand if it applies, and deletes that file. A human queue that cannot be written is only a warning. That includes a `human-queue.md` that is a symbolic or hard link, or the same file as `applied.jsonl`: it is left alone. `applied.jsonl` itself must be absent or a regular file with one name: `news apply` refuses a symbolic or hard link, a folder or a special file before it commits, and settlement keeps `apply-pending.json` if the log has become one since. Replace a link with a copy of the file it leads to.
+- This covers a process that fails or is killed. It does not claim to survive power loss.
+
+Differences from the Python tool:
+
+- `--repo` names the repository; otherwise it is found from the current directory.
+- A run folder without an adapter hash is accepted only if every part of its `human.yaml` follows from other records: the proposer from both `pr-decisions.json` and `pr-body.md`, the date and decisions from `applied.jsonl`, the order from the proposals file and the hashes from `gate.json`. A run that applied nothing, or that was given a `--date` other than the day it ran, cannot show this. Delete its `human.yaml` to regenerate it.
+- Errors and exit statuses are those of `terraphim-agent`; with `--robot` they arrive as its JSON envelope.
+
+Provenance of a proposal is the whole run folder: `units.json` (sources and input hashes), `gate.json` (proposal hashes), `pr-decisions.json`, the generated `human.yaml`, `pr-state.json`, `applied.jsonl` (the apply record) and `pr-body.md`.
 
 ## Testing
 

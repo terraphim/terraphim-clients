@@ -18,7 +18,6 @@ mod host_isolation;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::thread;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -156,64 +155,8 @@ async fn start_test_server() -> Result<Option<(ServerProcessGuard, String)>> {
         .env("RUST_LOG", "warn")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut server = ServerProcessGuard::spawn(&mut command)?;
-
-    println!("[TEST] Server spawned with PID: {:?}", server.id());
-
-    // Wait for server to be ready
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()?;
-    let health_url = format!("{}/health", server_url);
-    println!("[TEST] Health check URL: {}", health_url);
-
-    for attempt in 1..=30 {
-        thread::sleep(Duration::from_millis(500));
-
-        if attempt % 5 == 0 {
-            println!("[TEST] Waiting for server... attempt {}/30", attempt);
-        }
-
-        match client.get(&health_url).send().await {
-            Ok(response) if response.status().is_success() => {
-                println!("✓ Server ready after {} seconds", attempt / 2);
-                return Ok(Some((server, server_url)));
-            }
-            Ok(response) => {
-                println!("[TEST] Health check returned status: {}", response.status());
-            }
-            Err(e) => {
-                if attempt % 5 == 0 {
-                    println!("[TEST] Health check error: {}", e);
-                }
-            }
-        }
-
-        if let Ok(Some(status)) = server.try_wait() {
-            let stderr = server
-                .take_stderr()
-                .map(|mut s| {
-                    let mut buf = String::new();
-                    std::io::Read::read_to_string(&mut s, &mut buf).ok();
-                    buf
-                })
-                .unwrap_or_default();
-            let stdout = server
-                .take_stdout()
-                .map(|mut s| {
-                    let mut buf = String::new();
-                    std::io::Read::read_to_string(&mut s, &mut buf).ok();
-                    buf
-                })
-                .unwrap_or_default();
-            println!("[TEST] Server exited early with status: {}", status);
-            println!("[TEST] Server stderr: {}", stderr);
-            println!("[TEST] Server stdout: {}", stdout);
-            return Err(anyhow::anyhow!("Server exited early: {}", status));
-        }
-    }
-
-    Err(anyhow::anyhow!("Server failed to start within 60s"))
+    let server = ServerProcessGuard::spawn_ready(&mut command, port, Duration::from_secs(15))?;
+    Ok(Some((server, server_url)))
 }
 
 /// Clean up test resources (directories and files).  Does **not** kill the
@@ -311,11 +254,9 @@ async fn search_via_server(
                         e
                     ));
                 }
-                thread::sleep(Duration::from_secs(1));
             }
         }
     }
-    thread::sleep(Duration::from_millis(500));
 
     let search_query = SearchQuery {
         search_term: NormalizedTermValue::new(query.to_string()),
@@ -494,8 +435,6 @@ async fn test_knowledge_graph_ranking_impact() -> Result<()> {
     };
     let api_client = ApiClient::new(&server_url);
 
-    thread::sleep(Duration::from_secs(3));
-
     println!("\nStep 2: Loading configuration...");
     // Regression guard (Refs #275): BM25 baseline must be the local Ripgrep
     // role, never an external service like Quickwit on localhost:7280.
@@ -656,17 +595,10 @@ async fn test_term_specific_boosting() -> Result<()> {
     };
     let client = ApiClient::new(&server_url);
 
-    // Wait longer for KG initialization (lightweight test KG initializes faster)
-    println!("Waiting for server and KG initialization...");
-    thread::sleep(Duration::from_secs(5));
-
     let test_terms = vec!["rust", "neural networks", "machine learning"];
 
     for term in &test_terms {
         println!("\nTesting term: '{}'", term);
-
-        // Add delay between searches to avoid overwhelming the server
-        thread::sleep(Duration::from_secs(1));
 
         // Use Default role with title-scorer for reliable search
         let (results, ranks) = search_via_server(&client, term, "Default").await?;
@@ -706,10 +638,6 @@ async fn test_role_switching() -> Result<()> {
     };
     let client = ApiClient::new(&server_url);
 
-    // Wait longer for KG initialization
-    println!("Waiting for server and KG initialization...");
-    thread::sleep(Duration::from_secs(5));
-
     // Only test with Default role which is reliable
     // Test Engineer has terraphim-graph which can timeout
     let roles = vec!["Default"];
@@ -729,7 +657,6 @@ async fn test_role_switching() -> Result<()> {
                             break Err(e);
                         }
                         println!("  ⚠️ Role switch timeout, retrying {}/3...", switch_retry);
-                        thread::sleep(Duration::from_secs(3));
                     }
                 }
             };
@@ -738,9 +665,6 @@ async fn test_role_switching() -> Result<()> {
                 println!("  ⚠️ Skipping role '{}' due to timeout", role);
                 continue;
             }
-
-            // Give server time to load role configuration and thesaurus
-            thread::sleep(Duration::from_secs(2));
 
             // Verify role was set (with retry)
             let config = match client.get_config().await {
@@ -780,7 +704,6 @@ async fn test_role_switching() -> Result<()> {
                             "    ⚠️ Search timeout, retrying {}/{}...",
                             retry_count, max_retries
                         );
-                        thread::sleep(Duration::from_secs(2));
                     }
                 }
             };

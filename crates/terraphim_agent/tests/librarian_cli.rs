@@ -204,3 +204,150 @@ fn robot_mode_answers_with_one_json_envelope() {
         "{r}"
     );
 }
+
+#[test]
+fn audit_compares_named_revisions_without_writing_or_disclosing_sources() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use terraphim_librarian::{Concept, Layer, Quote, QuoteKind, Store};
+
+    let host = HOST.replace(
+        "*forbidden*)",
+        r#"*changed*) echo '{"alarms":["SECRET new","SECRET common"],"unchecked":["SECRET new"]}' ;;
+    *old*) echo '{"alarms":["SECRET old","SECRET common"],"unchecked":["SECRET old"]}' ;;
+    *forbidden*)"#,
+    );
+    let f = Fixture::new(&host, PROPOSALS);
+    let store = Store::open(f.path("store"));
+    let mut layer = Layer::default();
+    layer.data.classes.insert("item".into(), "Items".into());
+    let concept = |id: &str, context: &str| Concept {
+        id: id.into(),
+        label: id.into(),
+        synonyms: vec![],
+        context: context.into(),
+        is_a: "item".into(),
+        is_a_reason: None,
+        quote: Quote {
+            unit: id.into(),
+            span: "widget".into(),
+            kind: QuoteKind::Usage,
+        },
+        gloss: None,
+        relations: vec![],
+    };
+    layer.concepts.insert("old".into(), concept("old", "law"));
+    layer
+        .concepts
+        .insert("locked".into(), concept("locked", "law"));
+    let first = store.commit(None, &layer).unwrap();
+    layer.concepts.clear();
+    for id in [
+        "root", "new", "past", "missing", "locked", "hidden", "changed",
+    ] {
+        layer.concepts.insert(id.into(), concept(id, "law"));
+    }
+    layer
+        .concepts
+        .insert("other".into(), concept("other", "other"));
+    let second = store.commit(Some(&first), &layer).unwrap();
+    let snapshot = || {
+        let mut files = std::collections::BTreeMap::new();
+        let mut dirs = vec![f.path("store")];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    files.insert(path.clone(), fs::read(path).unwrap());
+                }
+            }
+        }
+        files
+    };
+    let before = snapshot();
+    let claim = |period: &str, value: u8| json!({"subject":"limit","period":period,"value":value.to_string()});
+    let mut hello = json!({
+        "units":{
+            "root":{"context":"law","text":"widget"},
+            "new":{"context":"law","text":"widget"},
+            "past":{"context":"law","text":"widget"},
+            "other":{"context":"other","text":"widget"},
+            "hidden":{"context":"private","text":"SECRET"},
+            "changed":{"context":"law","text":"widget"}
+        },
+        "public":["law","other"],"prompt":"p1","prompts":{},
+        "audit":{
+            "inaccessible":["locked"],
+            "links":{"new":"https://example.org/new","hidden":"https://example.org/SECRET"},
+            "approved_sha256":{"changed":format!("{:x}",Sha256::digest("widget"))},
+            "revisions":{(second.clone()):{
+            "roots":["root","past","other","changed"],
+            "superseded":["concept:new"],
+            "claims":{"concept:root":claim("2020",1),"concept:new":claim("2020",2),
+                      "concept:past":claim("2019",3),"concept:other":claim("2020",4)}
+        }}}
+    });
+    fs::write(f.path("units.json"), format!("{hello}\n")).unwrap();
+    let args = ["audit", "store", &second, "--since", &first];
+    let (ok, text) = f.run(&args);
+    assert!(
+        ok && text.contains("cleared failure") && !text.contains("span missing"),
+        "{text}"
+    );
+    hello["units"]["changed"]["text"] = json!("widgets");
+    fs::write(f.path("units.json"), format!("{hello}\n")).unwrap();
+    let report = || {
+        let output = host_isolation::isolated_command(env!("CARGO_BIN_EXE_terraphim-agent"))
+            .current_dir(f.0.path())
+            .args(["--robot", "librarian", "--host", "sh", "--sources", "."])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("SECRET"));
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["data"].clone()
+    };
+    let data = report();
+    assert_eq!(data, report());
+    assert_eq!(data["revision"], second);
+    let findings = data["findings"].as_array().unwrap();
+    let matching = |reason: &str| findings.iter().filter(|f| f["reason"] == reason).count();
+    assert_eq!(matching("source missing"), 1);
+    assert_eq!(matching("span missing"), 1);
+    assert_eq!(matching("source changed since approval"), 1);
+    assert_eq!(matching("source inaccessible"), 2);
+    assert_eq!(matching("explicitly superseded"), 1);
+    assert_eq!(matching("disconnected concept"), 1);
+    let conflicts: Vec<_> = findings
+        .iter()
+        .filter(|f| f["category"] == "possible_conflict")
+        .collect();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0]["ids"], json!(["concept:new", "concept:root"]));
+    assert_eq!(conflicts[0]["links"], json!(["https://example.org/new"]));
+    assert_eq!(matching("host alarm"), 2);
+    for change in ["appeared", "cleared"] {
+        let delta = data["comparison"][change].as_array().unwrap();
+        for reason in ["host alarm", "host check incomplete"] {
+            assert_eq!(delta.iter().filter(|f| f["reason"] == reason).count(), 1);
+        }
+        assert!(!delta.iter().any(|f| f["ids"] == json!(["concept:locked"])));
+    }
+
+    assert!(
+        data["comparison"]["cleared"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["ids"] == json!(["concept:old"]))
+    );
+    hello["audit"]["unexpected"] = json!(true);
+    fs::write(f.path("units.json"), format!("{hello}\n")).unwrap();
+    assert!(f.run(&["status", "proposals.yaml", "run"]).0);
+    assert!(!f.run(&args).0);
+
+    assert!(!f.run(&["audit", "store", "../HEAD"]).0);
+    assert_eq!(before, snapshot());
+}

@@ -31,6 +31,10 @@
 //! for a symlink between the check and the delete (TOCTOU), so it is a
 //! best-effort defence rather than a guarantee.
 
+mod op_policy;
+mod skill_scan;
+pub use skill_scan::check_skill;
+
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path};
 use terraphim_automata::{find_matches, load_thesaurus_from_json};
@@ -1573,7 +1577,7 @@ pub struct GuardResult {
 /// One stage's trace during guard evaluation. Used by `--explain`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuardStageTrace {
-    /// Stage name: `allowlist`, `destructive`, `suspicious`, or `default`.
+    /// Stage name: `1Password`, `allowlist`, `destructive`, `suspicious`, or `default`.
     pub stage: String,
     /// Whether the thesaurus matched anything for this stage.
     pub matched: bool,
@@ -1593,7 +1597,8 @@ pub struct GuardTrace {
     /// Final decision (same fields as `GuardResult`).
     #[serde(flatten)]
     pub result: GuardResult,
-    /// Per-stage trace in priority order: allowlist, destructive, suspicious, default.
+    /// Per-stage trace in priority order: allowlist, destructive, suspicious,
+    /// default. A 1Password block is reported as that stage alone.
     pub stages: Vec<GuardStageTrace>,
 }
 
@@ -1671,6 +1676,23 @@ pub struct CommandGuard {
     destructive_thesaurus: Thesaurus,
     allowlist_thesaurus: Thesaurus,
     suspicious_thesaurus: Thesaurus,
+    op_inject_only: bool,
+}
+
+/// Turns the 1Password rule on for every command guard of this process.
+pub const OP_INJECT_ONLY_ENV: &str = "TERRAPHIM_GUARD_OP_INJECT_ONLY";
+
+/// Whether this host opted into the 1Password rule with [`OP_INJECT_ONLY_ENV`].
+pub fn op_inject_only_from_env() -> bool {
+    op_inject_only(std::env::var_os(OP_INJECT_ONLY_ENV).as_deref())
+}
+
+/// Only an absent or empty value, `0`, `false`, `no` and `off` leave the rule
+/// off. Any other value turns it on, so a mistyped value never disables it.
+fn op_inject_only(value: Option<&std::ffi::OsStr>) -> bool {
+    let Some(value) = value else { return false };
+    let value = value.to_string_lossy().trim().to_ascii_lowercase();
+    !matches!(value.as_str(), "" | "0" | "false" | "no" | "off")
 }
 
 impl Default for CommandGuard {
@@ -1693,7 +1715,14 @@ impl CommandGuard {
             destructive_thesaurus,
             allowlist_thesaurus,
             suspicious_thesaurus,
+            op_inject_only: false,
         }
+    }
+
+    /// Allow only `op inject` into memory from the 1Password CLI. Off by default.
+    pub fn with_op_inject_only(mut self, on: bool) -> Self {
+        self.op_inject_only = on;
+        self
     }
 
     /// Get the default embedded destructive patterns JSON string
@@ -1730,13 +1759,15 @@ impl CommandGuard {
             destructive_thesaurus,
             allowlist_thesaurus,
             suspicious_thesaurus,
+            op_inject_only: false,
         })
     }
 
     /// Check a command against guard patterns
     ///
     /// Returns a GuardResult indicating whether the command should be allowed, sandboxed, or blocked.
-    /// Priority: allowlist first, then destructive check, then suspicious check, then default allow.
+    /// Priority: the 1Password rule first if it is on (no allowlist entry overrides
+    /// it), then allowlist, destructive check, suspicious check and default allow.
     ///
     /// This is a thin wrapper around [`Self::check_with_trace`] that drops the
     /// per-stage trace. The trace is cheap to build (a `Vec<4>` of small
@@ -1750,8 +1781,22 @@ impl CommandGuard {
     /// Same as `check` but additionally returns per-stage traces showing
     /// which stage matched and how the final decision was reached.
     ///
-    /// Priority: allowlist first, then destructive, then suspicious, then default.
+    /// Priority: 1Password rule if it is on, then allowlist, destructive, suspicious
+    /// and default.
     pub fn check_with_trace(&self, command: &str) -> GuardTrace {
+        if self.op_inject_only
+            && let Some(&(_, violation)) = op_policy::violations(command).first()
+        {
+            return GuardTrace {
+                result: GuardResult::block("[redacted]".into(), violation.reason(), "op".into()),
+                stages: vec![GuardStageTrace {
+                    stage: "1Password".into(),
+                    matched: true,
+                    matched_term: Some("op".into()),
+                    outcome: "block".into(),
+                }],
+            };
+        }
         let mut stages = Vec::with_capacity(4);
 
         // The destructive matches are computed once, before the allowlist
@@ -1981,6 +2026,64 @@ impl CommandGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn op_rule_is_off_by_default() {
+        let custom = CommandGuard::from_json(
+            CommandGuard::default_destructive_json(),
+            CommandGuard::default_allowlist_json(),
+            None,
+        )
+        .unwrap();
+        for guard in [CommandGuard::new(), custom] {
+            let trace = guard.check_with_trace("op read op://fake/test/token");
+            assert_eq!(trace.result.decision, GuardDecision::Allow);
+            assert!(trace.stages.iter().all(|stage| stage.stage != "1Password"));
+        }
+    }
+
+    #[test]
+    fn only_clear_off_values_leave_the_op_rule_off() {
+        use std::ffi::OsStr;
+        assert!(!op_inject_only(None));
+        for off in ["", " ", "0", "false", "FALSE", "no", "off"] {
+            assert!(!op_inject_only(Some(OsStr::new(off))), "{off:?}");
+        }
+        for on in ["1", "true", "yes", "on", "flase"] {
+            assert!(op_inject_only(Some(OsStr::new(on))), "{on:?}");
+        }
+    }
+
+    #[test]
+    fn op_policy_precedes_allowlist_and_redacts() {
+        // The allowlist permits exactly this command, so only the order of the
+        // stages decides.
+        let command = "op read op://fake/test/token";
+        let allowlist = r#"{
+            "name": "custom_allowlist",
+            "data": {
+                "op read op://fake/test/token": {
+                    "id": 1,
+                    "nterm": "test_op_read",
+                    "url": "Permitted by a custom allowlist"
+                }
+            }
+        }"#;
+        let guard =
+            CommandGuard::from_json(CommandGuard::default_destructive_json(), allowlist, None)
+                .unwrap();
+
+        let off = guard.check_with_trace(command);
+        assert_eq!(off.result.decision, GuardDecision::Allow);
+        assert_eq!(off.stages.len(), 1);
+        assert_eq!(off.stages[0].stage, "allowlist");
+        assert!(off.stages[0].matched);
+
+        let result = guard.with_op_inject_only(true).check(command);
+        assert_eq!(result.decision, GuardDecision::Block);
+        assert_eq!(result.command, "[redacted]");
+        assert!(result.reason.unwrap().contains("op-inject-memory.sh"));
+    }
 
     // === Existing tests (must all pass) ===
 

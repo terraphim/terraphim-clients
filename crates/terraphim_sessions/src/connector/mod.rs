@@ -339,7 +339,7 @@ impl ConnectorRegistry {
         &self.connectors
     }
 
-    #[cfg(all(test, any(feature = "kilo-connector", feature = "opencode-connector")))]
+    #[cfg(test)]
     pub(crate) fn with_connectors(connectors: Vec<Box<dyn SessionConnector>>) -> Self {
         Self { connectors }
     }

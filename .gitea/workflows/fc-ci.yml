@@ -44,32 +44,29 @@ jobs:
       - name: Agent server feature check
         run: CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo check -p terraphim_agent --features server --all-targets --offline --locked
 
-      # Skips justified by Firecracker run 58947: echo, /bin/true, /bin/false,
-      # and /var/tmp are absent from the minimal Firecracker guest rootfs.
+      # One cargo invocation for four library suites. Separate `-p` runs resolve
+      # different features for shared dependencies (tokio, reqwest, serde_json
+      # and others), so each step rebuilt crates that an earlier step had built,
+      # and job 122415 (run 62780) exceeded the 2700s limit. Keep these packages together.
+      # terraphim_sessions stays separate: joining them would add its connector
+      # features to the enrichment tests.
+      #
+      # Skips justified by Firecracker run 58947: echo, /bin/true and /bin/false
+      # are absent from the minimal Firecracker guest rootfs.
+      # The guard_patterns tests need a /var/tmp that resolves in the guest root
+      # image. The guest root disk is read-only, so no step can create it. The
+      # guard blocks when the root does not resolve, whatever the reason. If
+      # these tests fail, first check that the image of that CI host has it.
       # - test_execute_async_captures_stdout spawns echo, which does not exist
       #   in the guest rootfs.
-      # - test_a_temporary_cleanup_stays_allowed_in_every_spelling and
-      #   test_tmp_cleanup_allows_paths_inside_the_root call
-      #   std::fs::canonicalize on /var/tmp, which is absent.
-      # - test_rm_rf_var_tmp_allowed exercises an rm -rf /var/tmp spelling
-      #   rooted at the missing /var/tmp directory.
       # - a_measured_scenario_keeps_every_sample_in_run_order and
       #   the_warm_up_starts_the_binary_and_refuses_one_that_fails spawn
       #   /bin/true and /bin/false, neither of which exists in the guest.
-      - name: terraphim_agent library tests
-        run: CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test -p terraphim_agent --lib --offline --locked --no-fail-fast -- --skip commands::modes::local::tests::test_execute_async_captures_stdout --skip guard_patterns::tests::test_a_temporary_cleanup_stays_allowed_in_every_spelling --skip guard_patterns::tests::test_rm_rf_var_tmp_allowed --skip guard_patterns::tests::test_tmp_cleanup_allows_paths_inside_the_root --skip perf_gate::tests::a_measured_scenario_keeps_every_sample_in_run_order --skip perf_gate::tests::the_warm_up_starts_the_binary_and_refuses_one_that_fails
+      - name: agent, grep, mcp and mcp_server library tests
+        run: CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test -p terraphim_agent -p terraphim_grep -p terraphim_mcp -p terraphim_mcp_server --lib --offline --locked --no-fail-fast -- --skip commands::modes::local::tests::test_execute_async_captures_stdout --skip perf_gate::tests::a_measured_scenario_keeps_every_sample_in_run_order --skip perf_gate::tests::the_warm_up_starts_the_binary_and_refuses_one_that_fails
 
       - name: terraphim-cli binary tests
         run: CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test -p terraphim-cli --bins --offline --locked --no-fail-fast
-
-      - name: terraphim_grep library tests
-        run: CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test -p terraphim_grep --lib --offline --locked --no-fail-fast
-
-      - name: terraphim_mcp library tests
-        run: CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test -p terraphim_mcp --lib --offline --locked --no-fail-fast
-
-      - name: terraphim_mcp_server library tests
-        run: CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test -p terraphim_mcp_server --lib --offline --locked --no-fail-fast
 
       - name: terraphim_sessions enrichment library tests
         run: CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test -p terraphim_sessions --features enrichment --lib --offline --locked --no-fail-fast

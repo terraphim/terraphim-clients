@@ -2,6 +2,32 @@
 
 All notable changes to terraphim_agent are documented here.
 
+## [3.1.5] - 2026-12-31
+
+Version 3.1.4 was published only as programs on GitHub. It holds the fix for
+`sessions search` below and nothing else that is new.
+
+### Added
+- `librarian news` proposes, checks and applies vocabulary changes from public
+  news (#724). It is available on Unix.
+- `librarian audit` checks a stored revision against the current sources and
+  writes nothing to the store. `--since` compares it with another revision (#701).
+- The command guard can block the 1Password CLI, except `op inject` with an
+  output that stays in memory (#727, #749). This is off by default.
+  `TERRAPHIM_GUARD_OP_INJECT_ONLY=1` turns it on. `guard --skill PATH` finds such
+  commands in skill files.
+- `validate --connectivity --domain-model FILE` checks whether the matching
+  concepts of a text are connected in a domain model (#703).
+
+### Fixed
+- Updates on Linux keep a program that starts (#717). The GNU build runs on
+  systems with glibc 2.28 or later. A static MUSL program updates to the MUSL
+  build. The new program must start before it replaces the old one. If it does
+  not start, the installed program stays.
+- `sessions search` no longer crashes when the first message of a
+  session has a multibyte character at byte 100 (#730).
+- A search in a role finds a concept by its display heading too (#696).
+
 ## [3.1.3] - 2026-12-27
 
 ### Added

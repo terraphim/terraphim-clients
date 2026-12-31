@@ -4,7 +4,23 @@ All notable changes to `terraphim_update` are documented here. The format is
 based on [Keep a Changelog](https://keepachangelog.com/) and the project
 adheres to [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## [3.1.5] - 2026-12-31
+
+### Fixed
+- The GNU build for Linux runs on systems with glibc 2.28 or later (#717).
+- A static MUSL program updates to the MUSL build (#717). Before, every x86_64
+  Linux program took the GNU build, which does not start on a host with an
+  older glibc.
+- An update runs the new program with `--version` before it replaces the
+  installed one. If the new program does not start, the installed one stays.
+  This holds for the R2 and for the GitHub path.
+- An update from GitHub takes the archive of the same program. Before, it took
+  the first archive for the host, so `terraphim-grep` and `terraphim-cli` got
+  the archive of `terraphim-agent` and the update failed.
+- A failed installation from R2 is final. Before, the update downloaded the
+  same archive again from GitHub.
+
+## 3.1.3 and earlier
 
 ### Added
 - **R2 manifest backend** (`manifest` module): storage-agnostic distribution via
@@ -42,17 +58,6 @@ adheres to [Semantic Versioning](https://semver.org/).
   `/usr/local/bin` (fixes install-path shadowing by `~/.cargo/bin`).
 
 ### Fixed
-- A static MUSL program updates to the MUSL build. Before, every x86_64 Linux
-  program took the GNU build, which does not start on a host with an older
-  glibc.
-- An update runs the new program with `--version` before it replaces the
-  installed one. If the new program does not start, the installed one stays.
-  This holds for the R2 and for the GitHub path.
-- An update from GitHub takes the archive of the same program. Before, it took
-  the first archive for the host, so `terraphim-grep` and `terraphim-cli` got
-  the archive of `terraphim-agent` and the update failed.
-- A failed installation from R2 is final. Before, the update downloaded the
-  same archive again from GitHub.
 - Wrong repo default (`terraphim-ai` → `terraphim-clients`).
 - `GITHUB_TOKEN` not forwarded → `403 rate limit exceeded` on shared IPs.
 - Install-path shadowing: updates to `/usr/local/bin` masked by `~/.cargo/bin`.

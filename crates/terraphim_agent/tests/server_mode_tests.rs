@@ -5,7 +5,6 @@ use anyhow::Result;
 use serial_test::serial;
 use std::process::{Command, Stdio};
 use std::str;
-use std::thread;
 use std::time::Duration;
 use tokio::time::timeout;
 
@@ -44,43 +43,8 @@ async fn start_test_server() -> Result<Option<(ServerProcessGuard, String)>> {
         .env("RUST_LOG", "info")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut server = ServerProcessGuard::spawn(&mut command)?;
-
-    // Wait for server to be ready
-    let client = reqwest::Client::new();
-    let health_url = format!("{}/health", server_url);
-
-    println!("Waiting for server to be ready at {}", health_url);
-
-    // Try to connect for up to 120 seconds (compilation + startup can be slow)
-    for attempt in 1..=120 {
-        thread::sleep(Duration::from_secs(1));
-
-        match client.get(&health_url).send().await {
-            Ok(response) if response.status().is_success() => {
-                println!("Server ready after {} seconds", attempt);
-                return Ok(Some((server, server_url)));
-            }
-            Ok(_) => println!("Server responding but not healthy (attempt {})", attempt),
-            Err(_) => println!("Server not responding yet (attempt {})", attempt),
-        }
-
-        // Check if server process is still running
-        match server.try_wait() {
-            Ok(Some(status)) => {
-                return Err(anyhow::anyhow!(
-                    "Server exited early with status: {}",
-                    status
-                ));
-            }
-            Ok(None) => {} // Still running
-            Err(e) => return Err(anyhow::anyhow!("Error checking server status: {}", e)),
-        }
-    }
-
-    Err(anyhow::anyhow!(
-        "Server failed to become ready within 120 seconds"
-    ))
+    let server = ServerProcessGuard::spawn_ready(&mut command, port, Duration::from_secs(120))?;
+    Ok(Some((server, server_url)))
 }
 
 /// Test helper to run TUI commands against a real server
@@ -183,12 +147,8 @@ async fn test_server_mode_search_with_selected_role() -> Result<()> {
         return Ok(());
     };
 
-    // Give server time to index documents
-    thread::sleep(Duration::from_secs(3));
-
     // Try to select Default role; may fail if server has no roles
     let (_, _, _select_code) = run_server_command(&server_url, &["roles", "select", "Default"])?;
-    thread::sleep(Duration::from_millis(500));
 
     // Test search using selected role (or server default if role select failed)
     let (stdout, stderr, code) =
@@ -225,9 +185,6 @@ async fn test_server_mode_search_with_role_override() -> Result<()> {
     let Some((server, server_url)) = start_test_server().await? else {
         return Ok(());
     };
-
-    // Give server time to index documents
-    thread::sleep(Duration::from_secs(2));
 
     // Test search with role override
     let (stdout, stderr, code) = run_server_command(
@@ -321,9 +278,6 @@ async fn test_server_mode_graph_command() -> Result<()> {
         return Ok(());
     };
 
-    // Give server time to build knowledge graph
-    thread::sleep(Duration::from_secs(5));
-
     // Test graph command with real server
     let (stdout, stderr, code) = run_server_command(&server_url, &["graph", "--top-k", "10"])?;
 
@@ -379,9 +333,6 @@ async fn test_server_mode_extract_command() -> Result<()> {
     let Some((server, server_url)) = start_test_server().await? else {
         return Ok(());
     };
-
-    // Give server time to load thesaurus
-    thread::sleep(Duration::from_secs(3));
 
     let test_text = "This is a test paragraph about Rust programming. Rust is a systems programming language that focuses on safety and performance. It has concepts like ownership, borrowing, and lifetimes.";
 
