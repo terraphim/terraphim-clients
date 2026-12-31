@@ -59,7 +59,7 @@ fn inspect(
     for (id, c) in &layer.concepts {
         citations.insert(
             format!("concept:{id}"),
-            (&c.quote.unit, &c.quote.span, Some(c.context.as_str())),
+            (&c.quote.unit, Some(&c.quote.span), Some(c.context.as_str())),
         );
         if layer.concepts.contains_key(&c.is_a) {
             connected.extend([id.as_str(), c.is_a.as_str()]);
@@ -122,7 +122,15 @@ fn inspect(
         ),
     ] {
         for (id, cite) in records {
-            citations.insert(format!("{kind}:{id}"), (&cite.unit, &cite.span, None));
+            citations.insert(format!("{kind}:{id}"), (&cite.unit, Some(&cite.span), None));
+        }
+    }
+    // An XML term cites whole units. Its label is source text, so the units identify it.
+    for term in &layer.data.xml_terms {
+        // One prefix for each role: unit ids are free text, so joining two could collide.
+        citations.insert(format!("xml_term:{}", term.unit), (&term.unit, None, None));
+        if let Some(unit) = &term.points_to {
+            citations.insert(format!("xml_points_to:{unit}"), (unit, None, None));
         }
     }
     let mut findings = BTreeSet::new();
@@ -148,29 +156,44 @@ fn inspect(
         let restricted = snapshot.inaccessible.contains(unit)
             || context.is_some_and(|c| !host.public(c))
             || expected.is_some_and(|c| !host.public(c));
+        let readable = !restricted && context.is_some();
         let links = snapshot
             .links
             .get(unit)
             .filter(|link| {
-                !restricted
-                    && context.is_some()
-                    && link.starts_with("https://")
-                    && !link.chars().any(char::is_control)
+                readable && link.starts_with("https://") && !link.chars().any(char::is_control)
             })
             .cloned()
             .into_iter()
             .collect::<Vec<_>>();
+        // An XML record is named by its unit key, which is source text and may name a withheld
+        // document. The key is shown only for a unit the host holds and lets the reviewer read:
+        // an absent unit has no context to show that it was public. Others are shown by a digest,
+        // stable between revisions.
+        let shown = match id.split_once(':') {
+            Some((role @ ("xml_term" | "xml_points_to"), key)) if !readable => {
+                format!("{role}_ref:{:x}", Sha256::digest(key))
+            }
+            _ => id.clone(),
+        };
         let mut add = |category, reason| {
             findings.insert(Finding {
                 category,
                 reason,
-                ids: vec![id.clone()],
+                ids: vec![shown.clone()],
                 links: links.clone(),
                 message: None,
             });
         };
         if meta.superseded.contains(&id) {
             add("failure", "explicitly superseded");
+        }
+        // A fact about the layer, so it does not depend on the state of the source.
+        if let Some(key) = id.strip_prefix("concept:")
+            && !connected.contains(key)
+            && !meta.roots.contains(key)
+        {
+            add("suggestion", "disconnected concept");
         }
         if restricted {
             add("unchecked", "source inaccessible");
@@ -184,7 +207,7 @@ fn inspect(
             add("failure", "source context changed");
             continue;
         }
-        if !occurs(span, text) {
+        if span.is_some_and(|span| !occurs(span, text)) {
             add("failure", "span missing");
         }
         if !snapshot.approved_sha256.contains_key(unit) {
@@ -196,12 +219,6 @@ fn inspect(
             .is_some_and(|hash| *hash != format!("{:x}", Sha256::digest(text)))
         {
             add("failure", "source changed since approval");
-        }
-        if let Some(key) = id.strip_prefix("concept:")
-            && !connected.contains(key)
-            && !meta.roots.contains(key)
-        {
-            add("suggestion", "disconnected concept");
         }
         if let Some(claim) = meta
             .claims
@@ -280,7 +297,7 @@ pub(super) fn run(
     let comparison=since.zip(previous).map(|(baseline,p)| {
         host.reply.line(format_args!("Compared with {baseline}"));
         for f in p.difference(&current) {
-            host.reply.line(format_args!("cleared {}: {} {:?}",f.category,f.reason,f.ids));
+            host.reply.line(format_args!("cleared {}: {} {:?} {:?}",f.category,f.reason,f.ids,f.links));
         }
         json!({"revision":baseline,"appeared":current.difference(&p).collect::<Vec<_>>(),"cleared":p.difference(&current).collect::<Vec<_>>()})
     });

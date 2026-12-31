@@ -2,6 +2,7 @@
 #[path = "support/host_isolation.rs"]
 mod host_isolation;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -61,6 +62,23 @@ impl Fixture {
             out.status.success(),
             String::from_utf8_lossy(&text).into_owned(),
         )
+    }
+
+    /// Every file below `name`, with its bytes.
+    fn files(&self, name: &str) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = BTreeMap::new();
+        let mut dirs = vec![self.path(name)];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    files.insert(path.clone(), fs::read(path).unwrap());
+                }
+            }
+        }
+        files
     }
 
     fn approve_all(&self) {
@@ -251,22 +269,7 @@ fn audit_compares_named_revisions_without_writing_or_disclosing_sources() {
         .concepts
         .insert("other".into(), concept("other", "other"));
     let second = store.commit(Some(&first), &layer).unwrap();
-    let snapshot = || {
-        let mut files = std::collections::BTreeMap::new();
-        let mut dirs = vec![f.path("store")];
-        while let Some(dir) = dirs.pop() {
-            for entry in fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    dirs.push(path);
-                } else {
-                    files.insert(path.clone(), fs::read(path).unwrap());
-                }
-            }
-        }
-        files
-    };
-    let before = snapshot();
+    let before = f.files("store");
     let claim = |period: &str, value: u8| json!({"subject":"limit","period":period,"value":value.to_string()});
     let mut hello = json!({
         "units":{
@@ -319,7 +322,7 @@ fn audit_compares_named_revisions_without_writing_or_disclosing_sources() {
     assert_eq!(matching("source changed since approval"), 1);
     assert_eq!(matching("source inaccessible"), 2);
     assert_eq!(matching("explicitly superseded"), 1);
-    assert_eq!(matching("disconnected concept"), 1);
+    assert_eq!(matching("disconnected concept"), 4);
     let conflicts: Vec<_> = findings
         .iter()
         .filter(|f| f["category"] == "possible_conflict")
@@ -349,5 +352,277 @@ fn audit_compares_named_revisions_without_writing_or_disclosing_sources() {
     assert!(!f.run(&args).0);
 
     assert!(!f.run(&["audit", "store", "../HEAD"]).0);
-    assert_eq!(before, snapshot());
+    assert_eq!(before, f.files("store"));
+}
+
+#[test]
+fn audit_checks_every_cited_record_and_keeps_structure_findings() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use terraphim_librarian::model::{
+        Cite, Event, Field, Norm, NormKind, Relation, Requirement, RequirementKind, Threshold,
+        XmlTerm,
+    };
+    use terraphim_librarian::{Concept, Layer, Quote, QuoteKind, Store};
+
+    let f = Fixture::new(HOST, PROPOSALS);
+    let store = Store::open(f.path("store"));
+    let concept = |id: &str, unit: &str| Concept {
+        id: id.into(),
+        label: id.into(),
+        synonyms: vec![],
+        context: "law".into(),
+        is_a: "item".into(),
+        is_a_reason: None,
+        quote: Quote {
+            unit: unit.into(),
+            span: "widget".into(),
+            kind: QuoteKind::Usage,
+        },
+        gloss: None,
+        relations: vec![],
+    };
+    let cite = |unit: &str, span: &str| Cite {
+        unit: unit.into(),
+        span: span.into(),
+    };
+    let norm = |id: &str, span: &str| Norm {
+        id: id.into(),
+        kind: NormKind::Duty,
+        actor: Some("actor".into()),
+        action: "action".into(),
+        conditions: vec!["condition".into()],
+        limit: None,
+        from_event: None,
+        source: cite("s", span),
+    };
+    let requirement = |id: &str, unit: &str| Requirement {
+        id: id.into(),
+        kind: RequirementKind::Rule,
+        norm: None,
+        source: cite(unit, "widget"),
+    };
+    let marked = |unit: &str, points_to: Option<&str>| XmlTerm {
+        label: "SECRET label".into(),
+        unit: unit.into(),
+        disposition: "out-of-scope".into(),
+        reason: None,
+        points_to: points_to.map(Into::into),
+    };
+    let mut layer = Layer::default();
+    layer.data.classes.insert("item".into(), "Items".into());
+    for id in ["actor", "action", "condition", "happening", "choice"] {
+        layer.concepts.insert(id.into(), concept(id, "s"));
+    }
+    // Concepts joined only by a parent link or a typed relation are connected.
+    for id in ["parent", "child", "from", "to"] {
+        layer.concepts.insert(id.into(), concept(id, "s"));
+    }
+    layer.concepts.get_mut("child").unwrap().is_a = "parent".into();
+    layer.concepts.get_mut("from").unwrap().relations = vec![Relation {
+        kind: "part_of".into(),
+        to: "to".into(),
+    }];
+    for (id, unit) in [("lone", "gone"), ("moved", "m"), ("shut", "locked")] {
+        layer.concepts.insert(id.into(), concept(id, unit));
+    }
+    layer.data.norms.insert("n1".into(), norm("n1", "must"));
+    layer.data.norms.insert("n2".into(), norm("n2", "shall"));
+    layer.data.events.insert(
+        "e1".into(),
+        Event {
+            id: "e1".into(),
+            term: "happening".into(),
+            source: cite("s", "never said"),
+        },
+    );
+    layer.data.fields.insert(
+        "Thing.choice".into(),
+        Field {
+            id: "Thing.choice".into(),
+            kind: "enum".into(),
+            enum_of: Some("choice".into()),
+            requirements: vec![],
+            system_supplied: Some("clock".into()),
+        },
+    );
+    for (id, unit) in [("r1", "locked"), ("r2", "unhashed")] {
+        layer
+            .data
+            .requirements
+            .insert(id.into(), requirement(id, unit));
+    }
+    // Unit keys are free text and may name a withheld document, here by both restriction routes.
+    layer.data.xml_terms = vec![
+        marked("SECRET/listed", None),
+        marked("SECRET/before", None),
+        marked("s", Some("SECRET/private-before")),
+    ];
+    let first = store.commit(None, &layer).unwrap();
+
+    layer.data.norms.insert("n2".into(), norm("n2", "must"));
+    layer.data.thresholds.insert(
+        "t1".into(),
+        Threshold {
+            id: "t1".into(),
+            value: "14".into(),
+            written: None,
+            unit: "days".into(),
+            comparator: "within".into(),
+            source: cite("gone", "14 days"),
+        },
+    );
+    layer.data.xml_terms = vec![
+        marked("gone", None),
+        marked("locked", None),
+        marked("edited", None),
+        marked("s", Some("target")),
+        // A unit id may itself hold the separator.
+        marked("s:target", None),
+        marked("SECRET/listed", Some("SECRET/private")),
+        marked("SECRET/private", Some("SECRET/listed")),
+    ];
+    // The same claim as before, now cited from a unit the source no longer holds.
+    layer.concepts.get_mut("to").unwrap().quote.unit = "redirected".into();
+    let second = store.commit(Some(&first), &layer).unwrap();
+
+    let sha = format!("{:x}", Sha256::digest("widget must act"));
+    let unit = |context: &str| json!({"context": context, "text": "widget must act"});
+    let claim =
+        |period: &str, value: &str| json!({"subject": "limit", "period": period, "value": value});
+    let metadata = json!({"claims": {
+        "norm:n1": claim("1900", "1"), "norm:n2": claim("2020", "2"),
+        "concept:from": claim("1950", "1"), "concept:to": claim("1950", "2")
+    }});
+    // Supersession names a restricted record by its key; the finding must not repeat it.
+    let mut superseding = metadata.clone();
+    superseding["superseded"] = json!(["xml_term:SECRET/listed"]);
+    let hello = json!({
+        "units": {
+            "s": unit("law"), "m": unit("other"), "edited": unit("law"), "unhashed": unit("law"),
+            "SECRET/private": unit("private"), "SECRET/private-before": unit("private")
+        },
+        "public": ["law", "other"], "prompt": "p1", "prompts": {},
+        "audit": {
+            "inaccessible": ["locked", "SECRET/listed", "SECRET/before"],
+            "links": {"s": "https://example.org/s", "SECRET/private": "https://example.org/SECRET"},
+            "approved_sha256": {"s": sha, "m": sha, "edited": "0"},
+            "revisions": {(first.clone()): metadata, (second.clone()): superseding}
+        }
+    });
+    fs::write(f.path("units.json"), format!("{hello}\n")).unwrap();
+    let before = f.files("store");
+
+    let robot = |args: &[&str]| {
+        let output = host_isolation::isolated_command(env!("CARGO_BIN_EXE_terraphim-agent"))
+            .current_dir(f.0.path())
+            .args(["--robot", "librarian", "--host", "sh", "--sources", "."])
+            .args(args)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(output.status.success(), "{text}");
+        assert!(!text.contains("SECRET"), "{text}");
+        serde_json::from_str::<Value>(&text).unwrap()["data"].clone()
+    };
+    // A restricted unit is named by its role and the digest of its key.
+    let hidden =
+        |role: &str, unit: &str| format!("{role}_ref:{:x}", Sha256::digest(unit.as_bytes()));
+    let inaccessible =
+        |role: &str, unit: &str| format!("unchecked source inaccessible [{}]", hidden(role, unit));
+    let summary = |findings: &Value| {
+        let mut lines: Vec<String> = findings
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                let (category, reason) = (&f["category"], &f["reason"]);
+                format!("{category} {reason} {}", f["ids"]).replace('"', "")
+            })
+            .collect();
+        lines.sort();
+        lines
+    };
+    let missing =
+        |role: &str, unit: &str| format!("failure source missing [{}]", hidden(role, unit));
+    let data = robot(&["audit", "store", &second]);
+    assert!(data["comparison"].is_null(), "{data}");
+    let found = summary(&data["findings"]);
+    let mut expected: Vec<String> = [
+        "failure source changed since approval [xml_term:edited]",
+        "failure source context changed [concept:moved]",
+        "failure source missing [concept:lone]",
+        "failure source missing [concept:to]",
+        "failure source missing [threshold:t1]",
+        "failure span missing [event:e1]",
+        "suggestion disconnected concept [concept:lone]",
+        "suggestion disconnected concept [concept:moved]",
+        "suggestion disconnected concept [concept:shut]",
+        "unchecked approval hash absent [requirement:r2]",
+        "unchecked source inaccessible [concept:shut]",
+        "unchecked source inaccessible [requirement:r1]",
+    ]
+    .map(String::from)
+    .into();
+    expected.extend([
+        // A missing unit has no context to show that its key may be printed.
+        missing("xml_term", "gone"),
+        missing("xml_points_to", "target"),
+        missing("xml_term", "s:target"),
+        inaccessible("xml_term", "locked"),
+        inaccessible("xml_term", "SECRET/listed"),
+        inaccessible("xml_term", "SECRET/private"),
+        inaccessible("xml_points_to", "SECRET/listed"),
+        inaccessible("xml_points_to", "SECRET/private"),
+        format!(
+            "failure explicitly superseded [{}]",
+            hidden("xml_term", "SECRET/listed")
+        ),
+    ]);
+    expected.sort();
+    assert_eq!(found, expected);
+
+    let comparison = robot(&["audit", "store", &second, "--since", &first])["comparison"].clone();
+    let cleared = summary(&comparison["cleared"]);
+    let appeared = summary(&comparison["appeared"]);
+    for line in [
+        inaccessible("xml_term", "SECRET/before"),
+        inaccessible("xml_points_to", "SECRET/private-before"),
+        // Cleared means no longer reported: nothing resolved this conflict.
+        "possible_conflict different values for the same subject, context and period \
+         [concept:from,concept:to]"
+            .into(),
+    ] {
+        assert!(cleared.contains(&line), "{line}\n{cleared:?}");
+    }
+    assert!(appeared.contains(&"failure source missing [concept:to]".into()));
+    // An unchanged restricted unit keeps one reference, so it is in neither list.
+    let kept = inaccessible("xml_term", "SECRET/listed");
+    assert!(!appeared.contains(&kept) && !cleared.contains(&kept));
+
+    let (ok, text) = f.run(&["audit", "store", &second, "--since", &first]);
+    assert!(ok && !text.contains("SECRET"), "{text}");
+    for line in [
+        format!("Audit of revision {second}"),
+        format!("Compared with {first}"),
+        r#"appeared failure: source missing ["threshold:t1"] []"#.into(),
+        r#"cleared failure: span missing ["norm:n2"] ["https://example.org/s"]"#.into(),
+        format!(
+            r#"cleared unchecked: source inaccessible ["{}"] []"#,
+            hidden("xml_term", "SECRET/before")
+        ),
+    ] {
+        assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+    }
+
+    let mut bare = hello.clone();
+    bare.as_object_mut().unwrap().remove("audit");
+    fs::write(f.path("units.json"), format!("{bare}\n")).unwrap();
+    let data = robot(&["audit", "store", &second]);
+    let absent = json!({"category": "unchecked", "reason": "revision metadata absent", "ids": [], "links": []});
+    assert!(
+        data["findings"].as_array().unwrap().contains(&absent),
+        "{data}"
+    );
+    assert_eq!(before, f.files("store"));
 }
