@@ -23,6 +23,7 @@ env:
 
 jobs:
   reject-fork-pr:
+    timeout-minutes: 60
     # A skipped job is not a failed check, so without this a fork PR would look
     # green while the Rust build below never ran. Fail closed instead.
     name: Reject fork PR (Rust CI needs the tailnet runner)
@@ -40,6 +41,7 @@ jobs:
           exit 1
 
   build:
+    timeout-minutes: 90
     # Never run fork PR code on the persistent self-hosted host.
     if: >-
       github.event_name != 'pull_request' ||
@@ -159,6 +161,7 @@ jobs:
         run: rm -rf "$RUNNER_TEMP/cargo-home" "$RUNNER_TEMP/target" "$RUNNER_TEMP/tools"
 
   client-packaging-contracts:
+    timeout-minutes: 60
     name: Client DEB/RPM packaging producer contracts
     runs-on: ubuntu-latest
     steps:

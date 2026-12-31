@@ -26,6 +26,7 @@ permissions:
 
 jobs:
   contract:
+    timeout-minutes: 60
     name: pkgbuild contract
     runs-on: ubuntu-latest
     steps:
@@ -34,6 +35,7 @@ jobs:
         run: python3 -m unittest discover -s tests -p "test_pkgbuild_release_contract.py" -v
 
   arch-package:
+    timeout-minutes: 60
     name: arch build + install
     runs-on: ubuntu-latest
     permissions:

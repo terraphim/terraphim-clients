@@ -53,6 +53,7 @@ env:
 
 jobs:
   check:
+    timeout-minutes: 60
     name: Check the release against the tested content
     runs-on: ubuntu-latest
     steps:
@@ -91,6 +92,7 @@ jobs:
         run: python3 ../tools/scripts/release/crates-io-release.py check --version "$VERSION" --digest "$DIGEST"
 
   publish:
+    timeout-minutes: 60
     name: Publish after the approval
     needs: check
     if: inputs.mode == 'publish' && github.ref == 'refs/heads/main'

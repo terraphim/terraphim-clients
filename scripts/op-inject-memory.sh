@@ -106,7 +106,7 @@ stop_if_signalled() {
 # Wait for the background job just started, then kill whatever is left of its
 # process group; sets `status`.
 supervise() {
-    local leader=$!
+    local leader=$! killed=0
     group=$leader
     if [ "$caught" -ne 0 ]; then
         signal_group TERM
@@ -117,11 +117,15 @@ supervise() {
         # A stopped job (one reading the terminal, say) would never finish.
         if [ -n "$(jobs -sp)" ]; then
             say "the job was stopped; killing it"
-            signal_group KILL
+            signal_group KILL && killed=1
         fi
         wait "$leader" 2>/dev/null
         status=$?
     done
+    # `wait` can still report the stop although the kill has ended the job.
+    if [ "$killed" -ne 0 ]; then
+        status=137
+    fi
     signal_group KILL
     group=''
     stop_if_signalled

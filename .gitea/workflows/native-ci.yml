@@ -4,6 +4,7 @@ on:
   workflow_dispatch:
 jobs:
   build:
+    timeout-minutes: 60
     # This lane starts freshly built executables beside its local server fixture.
     # The legacy Pop!_OS 20.04 dispatcher offloads to a newer glibc worker;
     # it can compile remotely but cannot run the returned binaries (run 51918).

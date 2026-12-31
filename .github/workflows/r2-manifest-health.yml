@@ -16,6 +16,7 @@ permissions:
 
 jobs:
   manifest-health:
+    timeout-minutes: 60
     runs-on: ubuntu-latest
     permissions:
       contents: read
