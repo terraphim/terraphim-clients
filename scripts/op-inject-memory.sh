@@ -2,7 +2,7 @@
 { set +x +v; } 2>/dev/null
 # Render a 1Password template into memory and feed it to a trusted consumer.
 #
-#   scripts/op-inject-memory.sh CONSUMER [ARG...] < TEMPLATE
+#   bash scripts/op-inject-memory.sh CONSUMER [ARG...] < TEMPLATE
 #
 # `op inject` renders the template from standard input into a private mode-700
 # directory on a memory-backed filesystem: tmpfs or ramfs at $XDG_RUNTIME_DIR

@@ -1,6 +1,6 @@
 {
  "recorded": "2026-12-27",
- "origin": "summary.roles of the Kimiko news digest; role thesauri live in Kimiko's workspace",
+ "origin": "Built-in example roles; automation/news-librarian/roles.json in the repository replaces them",
  "roles": [
   {
    "shortname": "ai-engineer",
@@ -17,14 +17,6 @@
    "source_sha256_12": "472797f3383e",
    "concepts": 591,
    "terms": 3130
-  },
-  {
-   "shortname": "kimiko-agent-infra",
-   "name": "Kimiko Agent Infra (gap-filler, authored 2026-10-20)",
-   "weight": 2.0,
-   "source_sha256_12": "97d3c1681f8e",
-   "concepts": 9,
-   "terms": 110
   },
   {
    "shortname": "rust-engineer",

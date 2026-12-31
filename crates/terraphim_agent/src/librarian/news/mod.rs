@@ -119,7 +119,7 @@ enum NewsCommand {
         #[arg(long)]
         out: Option<PathBuf>,
         /// PR mechanism and proposer recorded in generated decisions
-        #[arg(long, default_value = "pr-review:proposed-by-kaito")]
+        #[arg(long, default_value = "pr-review:unattributed")]
         by: String,
         /// UTC decision date for the generated adapter (YYYY-MM-DD) [default: today]
         #[arg(long)]

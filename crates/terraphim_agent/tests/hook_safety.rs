@@ -30,12 +30,22 @@ fn agent_binary() -> &'static str {
 
 /// Spawn the binary, pipe JSON to stdin, return parsed stdout.
 fn run_hook(extra_args: &[&str], payload: &str) -> (i32, String, String) {
+    run_hook_with_env(extra_args, payload, &[])
+}
+
+/// As `run_hook`, with variables set after the hermetic environment is applied.
+fn run_hook_with_env(
+    extra_args: &[&str],
+    payload: &str,
+    env: &[(&str, &str)],
+) -> (i32, String, String) {
     let mut cmd = Command::new(agent_binary());
     cmd.arg("hook")
         .arg("--hook-type")
         .arg("pre-tool-use")
         .args(extra_args);
     apply_hermetic_env(&mut cmd).expect("apply hermetic env");
+    cmd.envs(env.iter().copied());
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -183,12 +193,20 @@ fn rm_rf_tmp_foo_passes_through_with_warning() {
 }
 
 #[test]
-fn op_read_denied_by_default_guard() {
-    let (code, stdout, _) = run_hook(
-        &[],
-        &make_payload("git status && op --account demo read ref"),
+fn op_read_is_denied_only_when_the_rule_is_turned_on() {
+    let payload = make_payload("git status && op --account demo read ref");
+
+    let (code, stdout, stderr) = run_hook(&[], &payload);
+    assert_eq!(code, 0, "{stderr}");
+    let default = parse(&stdout);
+    assert!(
+        default["hookSpecificOutput"]["permissionDecision"].is_null(),
+        "{default}"
     );
-    assert_eq!(code, 0);
+
+    let on = [("TERRAPHIM_GUARD_OP_INJECT_ONLY", "1")];
+    let (code, stdout, stderr) = run_hook_with_env(&[], &payload, &on);
+    assert_eq!(code, 0, "{stderr}");
     assert_eq!(
         parse(&stdout)["hookSpecificOutput"]["permissionDecision"],
         "deny"

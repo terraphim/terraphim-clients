@@ -22,7 +22,7 @@ pub(crate) enum Violation {
 }
 
 pub(crate) const OP_POLICY: &str = "Use only op inject with private memory-backed storage: \
-     run scripts/op-inject-memory.sh CONSUMER < TEMPLATE (or the 1password-secrets op-mem.sh)";
+     run bash scripts/op-inject-memory.sh CONSUMER < TEMPLATE (or the 1password-secrets op-mem.sh)";
 
 impl Violation {
     pub(crate) fn reason(self) -> String {
@@ -355,19 +355,28 @@ fn lex(source: &str) -> Vec<Simple> {
                 }
                 lexer.end_command(!or);
             }
-            // `(( ... ))` is arithmetic: its `<<` is not a heredoc.
+            // `(( ... ))` is arithmetic: its `<<` is not a heredoc. When the inner
+            // parenthesis closes on its own, `((a); b)` is a nested subshell.
             '(' if chars.peek() == Some(&'(')
                 && lexer.word.is_none()
                 && lexer.current.words.is_empty() =>
             {
-                let mut span = String::from("(");
+                chars.next();
+                let mut span = String::new();
                 consume_substitution_tail(&mut chars, &mut span);
-                lexer.line += span.matches('\n').count();
-                for body in command_substitutions(&span) {
-                    lexer.push('$');
-                    lexer.word().raw.push_str(&format!("({body})"));
+                let end = lexer.line + span.matches('\n').count();
+                if chars.next_if_eq(&')').is_some() {
+                    for body in command_substitutions(&span) {
+                        lexer.substitution("$(", body, ')');
+                        lexer.end_word();
+                    }
+                } else {
+                    lexer.depth += 1;
+                    let body = span.strip_suffix(')').unwrap_or(&span).to_string();
+                    lexer.substitution("(", body, ')');
                     lexer.end_word();
                 }
+                lexer.line = end;
             }
             ';' => lexer.end_command(false),
             '(' => {
@@ -915,6 +924,13 @@ mod tests {
             "bash <<< 'op read ref'",
             "echo 'op read ref' | bash",
             "(( x = 1 << 2 ))\nop read ref\n2",
+            "(( $(op read ref) ))",
+            "(( x = `op read ref` + 1 ))",
+            "(( x = $(echo $(op read ref)) ))",
+            "((op read ref); true)",
+            "((true); op read ref)",
+            "((true); (op read ref))",
+            "((true); true); op read ref",
             "bash scripts/op-inject-memory.sh op read ref",
             "git commit -m \"$(cat <<'EOF'\nDon't\nEOF\n)\" && op read ref",
             "echo \"$(true # don't\n)\"; op read ref",
@@ -1001,6 +1017,8 @@ mod tests {
             "echo 'op run'",
             "tmux kill-session -t op",
             "find . -name op -type f",
+            "(( op = 1 << 2 ))\necho $op",
+            "((op inject -i t | consumer); true)",
             "case $x in\n  op) echo ;;\n  a|op) echo ;;\nesac",
             "[[ $x =~ (op|y) ]] && echo",
             "if [[ $x =~ ^(op|y)$ ]]; then echo; fi",

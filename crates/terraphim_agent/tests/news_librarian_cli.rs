@@ -444,7 +444,7 @@ fn propose_builds_a_pr_revision_with_honest_provenance() {
     for expected in [
         "generated crate adapter",
         "pr-decisions.json",
-        "by: \"pr-review:proposed-by-kaito\"",
+        "by: \"pr-review:unattributed\"",
         "date: \"2099-01-02\"",
     ] {
         assert!(adapter.contains(expected), "{adapter}");
@@ -1681,14 +1681,14 @@ fn a_consistently_edited_date_of_a_legacy_run_is_not_replaced() {
 #[test]
 fn a_consistently_edited_author_of_a_legacy_run_is_not_replaced() {
     // Every entry and the header.
-    legacy_refused(|a| a.replace("pr-review:proposed-by-kaito", "pr-review:someone-else"));
+    legacy_refused(|a| a.replace("pr-review:unattributed", "pr-review:someone-else"));
 }
 
 #[test]
 fn an_edited_header_of_a_legacy_run_is_not_replaced() {
     legacy_refused(|a| {
         a.replacen(
-            "proposer/mechanism: \"pr-review:proposed-by-kaito",
+            "proposer/mechanism: \"pr-review:unattributed",
             "proposer/mechanism: \"pr-review:someone-else",
             1,
         )
