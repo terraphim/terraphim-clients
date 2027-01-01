@@ -568,7 +568,9 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: client-managed-packages-*
-          path: packages
+          # Not `packages`: the repository has a folder with that name, and the
+          # upload below would take its content too.
+          path: rpm-signing
       - name: Install rpmsign
         run: |
           set -euo pipefail
@@ -582,7 +584,7 @@ jobs:
           set -euo pipefail
           for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
             bash .github/scripts/nfpm/sign-client-rpms.sh \
-              --packages "packages/client-managed-packages-$target" \
+              --packages "rpm-signing/client-managed-packages-$target" \
               --public-key .github/release-signing/rpm-signing-public-key.asc
           done
       - name: Install the signed RPMs on a system that refuses unsigned ones
@@ -590,13 +592,13 @@ jobs:
           set -euo pipefail
           for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
             bash .github/scripts/nfpm/check-signed-rpms.sh \
-              "packages/client-managed-packages-$target" \
+              "rpm-signing/client-managed-packages-$target" \
               .github/release-signing/rpm-signing-public-key.asc
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: signed-client-managed-packages
-          path: packages/*
+          path: rpm-signing/*
           if-no-files-found: error
           overwrite: false
 
