@@ -1032,6 +1032,25 @@ class ReleaseBinariesWorkflowContract(unittest.TestCase):
         self.assertNotIn("name: client-managed-packages", seal)
         self.assertIn("needs.sign-client-rpms.result == needs.build-client-packages.result &&", seal)
 
+    def test_downloads_do_not_land_in_a_folder_of_the_repository(self) -> None:
+        # `packages` did: the upload of the signed RPMs then also held
+        # packages/pi-terraphim-learn, and the seal refused the stage.
+        steps = [
+            step
+            for step in re.split(r"\n      - ", workflow_text())
+            if "actions/download-artifact@" in step
+        ]
+        self.assertGreaterEqual(len(steps), 7)
+        paths = []
+        for step in steps:
+            match = re.search(r"\n          path: (\S+)", step)
+            self.assertIsNotNone(match, step)
+            paths.append(match.group(1))
+        for path in paths:
+            if path != ".":
+                self.assertFalse((ROOT / path).exists(), path)
+        self.assertIn("path: rpm-signing/*\n", job_block("sign-client-rpms"))
+
     def test_managed_packages_are_stage_only_pending_3336(self) -> None:
         # The managed packages carry no centralized provenance attestation
         # (#3336), and the DEBs carry no signature. This asserts that no DEB
