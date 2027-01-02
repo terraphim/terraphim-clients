@@ -14,13 +14,13 @@ Consumes upstream crates (core, config-persistence, service, agents, kg-agents) 
 
 ## Current downloads
 <!-- terraphim-downloads:start -->
-Verified release links as of 19 October 2026. Core services and CLI clients have
+Verified release links as of 2 January 2027. Core services and CLI clients have
 separate releases.
 
 | Component | Release | Use |
 | --- | --- | --- |
 | Core project | [v1.21.3](https://github.com/terraphim/terraphim-ai/releases/tag/v1.21.3) | Stable core/source release |
-| CLI clients | [v1.21.22](https://github.com/terraphim/terraphim-clients/releases/tag/v1.21.22) | Stable `terraphim-grep`, agent and client tools |
+| CLI clients | [v3.1.5](https://github.com/terraphim/terraphim-clients/releases/tag/v3.1.5) | Stable `terraphim-grep`, agent and client tools |
 | Terraphim Editor | [v0.1.0-rc.4](https://github.com/terraphim/terraphim-editor/releases/tag/v0.1.0-rc.4) | Browser editor prerelease |
 | VS Code extension | [0.1.7](https://github.com/terraphim/terraphim-ai/releases/tag/terraphim_vscode-v0.1.7) | Prerelease VSIX for compatible editors |
 | Cursor plugin | [v0.2.7](https://github.com/terraphim/terraphim-cursor-plugin/releases/tag/v0.2.7) | Native Cursor plugin; separate from the VSIX catalogue |
